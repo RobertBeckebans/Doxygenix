@@ -1,362 +1,380 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-doxy_xml_inserter.py — fügt Doxygen-Kommentar-Stubs anhand von Doxygen-XML ins C++-Repo ein.
+doxy_xml_inserter_ai.py — Doxygen-XML-supported comment inserter
+with *mandatory* Pydantic-AI-Agent for intelligent documentation generation.
 
-Voraussetzungen
-- Doxygen wurde mit GENERATE_XML=YES ausgeführt (XML liegt im Ordner, z. B. build/xml).
-- Die in <location ... file="..." line="..."> referenzierten Pfade zeigen auf beschreibbare Dateien im Repo.
-
-Hauptfeatures
-- Nutzt <memberdef kind="function">, inkl. <location file/line> (Deklaration) und bodyfile/bodystart/bodyend (Definition).
-- Fügt Kommentare in Header (*.h, *.hpp, ...) und/oder Quellen (*.cpp, *.cc, *.cxx) ein (steuerbar mit --where).
-- Idempotent: erkennt vorhandene Doxygen-Blöcke (/** ... */ oder ///) oberhalb der Zielzeile und überspringt diese.
-- Nur-undokumentierte: standardmäßig werden nur Funktionen ohne briefdescription bearbeitet (abschaltbar).
-- Batch-Einfügen pro Datei von unten nach oben (verhindert Verschiebungsfehler).
+Process:
+1. Parse Doxygen XML
+2. Extract function signature + implementation
+3. Pydantic-AI Agent generates final Doxygen comment
+4. Comment is inserted in header/CPP (idempotent, no duplicates)
 """
 
 import argparse
 import os
 import re
 import sys
+from tqdm import tqdm
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-HEADER_EXTS = {'.h', '.hpp', '.hh', '.hxx'}
-SOURCE_EXTS = {'.c', '.cc', '.cpp', '.cxx'}
+from pydantic_ai import Agent
+from pydantic import BaseModel, Field
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.providers.ollama import OllamaProvider
 
-# ----------------------------- Utilities -----------------------------
 
-def is_header(path: Path) -> bool:
-    return path.suffix.lower() in HEADER_EXTS
+HEADER_EXTS = {".h", ".hpp", ".hh", ".hxx"}
+SOURCE_EXTS = {".c", ".cc", ".cpp", ".cxx"}
 
-def is_source(path: Path) -> bool:
-    return path.suffix.lower() in SOURCE_EXTS
+def is_header(p: Path) -> bool:
+    return p.suffix.lower() in HEADER_EXTS
 
-def normpath(p: str) -> str:
-    # Doxygen gibt oft absolute Pfade aus; normalize + resolve Links/.. ohne zu verlangen, dass sie existieren
-    return os.path.normpath(p)
+def is_source(p: Path) -> bool:
+    return p.suffix.lower() in SOURCE_EXTS
 
 def read_file(path: Path) -> List[str]:
-    text = path.read_text(encoding="utf-8", errors="ignore")
-    return text.splitlines()
+    return path.read_text(encoding="utf-8", errors="ignore").splitlines()
 
-def write_file(path: Path, lines: List[str]) -> None:
-    # Bewahre finalen Zeilenumbruch
+def write_file(path: Path, lines: List[str]):
     text = "\n".join(lines)
     if not text.endswith("\n"):
         text += "\n"
     path.write_text(text, encoding="utf-8")
 
-def has_existing_doxygen(lines: List[str], decl_idx0: int) -> bool:
-    """
-    Prüft, ob direkt oberhalb der Deklarations-/Definitionszeile bereits ein Doxygen-Kommentar existiert.
-    Akzeptiert ///-Kette oder /** ... */-Block.
-    """
-    i = decl_idx0 - 1
-    # Skip blank lines
+def extract_text(node: ET.Element) -> str:
+    return "".join(node.itertext()).strip()
+
+def has_existing_doxygen(lines: List[str], decl_idx: int) -> bool:
+    i = decl_idx - 1
     while i >= 0 and lines[i].strip() == "":
         i -= 1
     if i < 0:
         return False
-
-    # ///-Kette?
-    j = i
-    saw_triple = False
-    while j >= 0 and lines[j].lstrip().startswith("///"):
-        saw_triple = True
-        j -= 1
-    if saw_triple:
+    if lines[i].lstrip().startswith("///"):
         return True
-
-    # /** ... */-Block?
-    j = i
-    while j >= 0 and "/*" not in lines[j]:
-        # wir scannen nur bis zum nächsten Blockstart; simple Heuristik reicht hier
-        j -= 1
-    if j >= 0 and lines[j].lstrip().startswith("/**"):
+    if lines[i].lstrip().startswith("/**"):
         return True
-
     return False
 
+
+# -----------------------------------------------------------------------------
+# Data Model
+# -----------------------------------------------------------------------------
 @dataclass
 class FuncInfo:
-    file: Path            # Ziel-Datei für Insert (Deklaration oder Definition)
-    line: int             # 1-basiert
+    file: Path
+    line: int
+    bodyfile: Optional[Path]
+    bodystart: Optional[int]
+    bodyend: Optional[int]
     name: str
-    definition: str       # z. B. "ReturnType ns::Cls::foo"
-    argsstring: str       # z. B. "(int x, std::string y) const"
-    brief: str            # evtl. leer
+    definition: str
+    argsstring: str
+    params: List[Tuple[str, Optional[str]]]
     returns: Optional[str]
-    params: List[Tuple[str, Optional[str]]]  # (name, type_spelling) falls verfügbar
+    brief: str
 
-def extract_text(node: ET.Element) -> str:
-    """Extrahiert den reinen, whitespace-bereinigten Textinhalt (auch bei Nested-Tags)."""
-    return "".join(node.itertext()).strip()
 
-# ----------------------------- XML Parse -----------------------------
-
+# -----------------------------------------------------------------------------
+# XML Parser
+# -----------------------------------------------------------------------------
 def parse_doxygen_xml(xml_dir: Path, prefer_decl: bool = True) -> List[FuncInfo]:
-    """
-    Lädt alle *.xml-Dateien und sammelt Function-Metadaten.
-    prefer_decl=True: nutze <location file/line> (Deklaration), sonst bodyfile/bodystart.
-    """
-    out: List[FuncInfo] = []
+    funcs: List[FuncInfo] = []
+
     for xf in xml_dir.glob("*.xml"):
         try:
-            tree = ET.parse(xf)
-        except ET.ParseError:
+            root = ET.parse(xf).getroot()
+        except: 
             continue
-        root = tree.getroot()
 
         for md in root.findall(".//memberdef[@kind='function']"):
+
             name = md.findtext("name") or ""
             definition = md.findtext("definition") or ""
             argsstring = md.findtext("argsstring") or ""
-            brief_node = md.find("briefdescription")
-            brief = extract_text(brief_node) if brief_node is not None else ""
 
-            # returns (optional)
-            rettype_node = md.find("type")
-            returns = extract_text(rettype_node) if rettype_node is not None else None
-            if returns and returns.lower() in ("void", "void *"):
+            # briefdescription
+            bd = md.find("briefdescription")
+            brief = extract_text(bd) if bd is not None else ""
+
+            # return type
+            tnode = md.find("type")
+            returns = extract_text(tnode) if tnode is not None else None
+            if returns and returns.lower() in ("void", "void*"):
                 returns = None
 
-            # params (names + types)
-            params: List[Tuple[str, Optional[str]]] = []
+            # params
+            params = []
             for p in md.findall("param"):
-                pname = p.findtext("declname") or p.findtext("defname") or ""
+                pname = p.findtext("declname") or ""
                 ptype_node = p.find("type")
                 ptype = extract_text(ptype_node) if ptype_node is not None else None
                 params.append((pname, ptype))
 
+            # location
             loc = md.find("location")
             if loc is None:
                 continue
 
-            # Deklaration
             file_decl = loc.get("file")
             line_decl = loc.get("line")
-            # Definition
-            body_file = loc.get("bodyfile")
-            body_start = loc.get("bodystart")
-            body_end = loc.get("bodyend")
-
-            target_file = None
-            target_line = None
+            bodyfile = loc.get("bodyfile")
+            bodystart = loc.get("bodystart")
+            bodyend = loc.get("bodyend")
 
             if prefer_decl and file_decl and line_decl:
-                target_file = normpath(file_decl)
+                target_file = Path(file_decl)
                 target_line = int(line_decl)
-            elif body_file and body_start:
-                target_file = normpath(body_file)
-                target_line = int(body_start)
-            elif file_decl and line_decl:
-                # fallback: wenigstens die Deklaration
-                target_file = normpath(file_decl)
-                target_line = int(line_decl)
+            elif bodyfile and bodystart:
+                target_file = Path(bodyfile)
+                target_line = int(bodystart)
             else:
                 continue
 
-            out.append(FuncInfo(
-                file=Path(target_file),
-                line=target_line,
-                name=name,
-                definition=definition,
-                argsstring=argsstring,
-                brief=brief,
-                returns=returns,
-                params=params
-            ))
-    return out
+            funcs.append(
+                FuncInfo(
+                    file=target_file,
+                    line=target_line,
+                    bodyfile=Path(bodyfile) if bodyfile else None,
+                    bodystart=int(bodystart) if bodystart else None,
+                    bodyend=int(bodyend) if bodyend else None,
+                    name=name,
+                    definition=definition,
+                    argsstring=argsstring,
+                    params=params,
+                    returns=returns,
+                    brief=brief,
+                )
+            )
+    return funcs
 
-# ----------------------------- Stub-Erzeugung -----------------------------
 
-def make_doxygen_block(fn: FuncInfo) -> str:
-    """
-    Erzeugt einen kompakten Kommentarblock aus Signaturinfos.
-    """
-    signature = (fn.definition + (fn.argsstring or "")).strip()
-    lines = ["/**"]
-    # \brief
-    if fn.brief:
-        lines.append(f" * \\brief {fn.brief}")
-    else:
-        lines.append(f" * \\brief {signature}")
-    # \param
-    for pname, ptype in fn.params:
-        pname = pname or "param"
-        hint = f"[{ptype}]" if ptype else ""
-        lines.append(f" * \\param {pname} {hint} Beschreibung noch ausfüllen.")
-    # \return
-    if fn.returns:
-        lines.append(f" * \\return [{fn.returns}] Beschreibung noch ausfüllen.")
-    lines.append(" */")
+# -----------------------------------------------------------------------------
+# Implementation Extractor
+# -----------------------------------------------------------------------------
+def extract_implementation(func: FuncInfo, repo_root: Path, max_chars=6000) -> str:
+    bodyfile = func.bodyfile or func.file
+    if not bodyfile.is_absolute():
+        bodyfile = (repo_root / bodyfile).resolve()
+
+    if not bodyfile.exists():
+        return ""
+
+    lines = read_file(bodyfile)
+    start = (func.bodystart or func.line) - 1
+    end = (func.bodyend or func.line) - 1
+
+    start = max(0, min(start, len(lines) - 1))
+    end = max(start, min(end, len(lines) - 1))
+
+    excerpt = "\n".join(lines[start : end + 1])
+    if len(excerpt) > max_chars:
+        excerpt = excerpt[:max_chars] + "\n/* ... truncated ... */"
+
+    return excerpt
+
+
+# -----------------------------------------------------------------------------
+# Pydantic AI
+# -----------------------------------------------------------------------------
+ollama_model = OpenAIChatModel(
+    model_name="gpt-oss:20b",
+    provider=OllamaProvider(base_url='http://localhost:11434/v1'),
+)
+
+llama_cpp_model = OpenAIChatModel(
+    model_name="gpt-oss:20b", # does not matter
+    provider=OpenAIProvider(base_url='http://localhost:8080/v1'),
+)
+
+class CommentModel(BaseModel):
+    brief: str = "MISSING"
+    details: Optional[str] = None
+    params: Dict[str, str] = Field(default_factory=dict)
+    returns: Optional[str] = None
+    throws: Optional[str] = None
+
+
+def render_ai_block(model: CommentModel) -> str:
+    lines = ["\t/*!"]
+    lines.append(f"\t\t\\brief {model.brief}")
+
+    if model.details:
+        for ln in model.details.split("\n"):
+            lines.append(f"\t\t{ln}")
+        lines.append("")
+
+    for pname, pdesc in model.params.items():
+        lines.append(f"\t\t\\param {pname} {pdesc}")
+
+    if model.returns:
+        lines.append(f"\t\t\\return {model.returns}")
+    if model.throws:
+        lines.append(f"\t\t\\throws {model.throws}")
+
+    lines.append("\t*/")
     return "\n".join(lines) + "\n"
 
-# ----------------------------- Insertion Engine -----------------------------
 
-def plan_insertions(funcs: List[FuncInfo],
-                    repo_root: Path,
-                    where: str,
-                    only_undocumented: bool,
-                    headers_include: str,
-                    headers_exclude: str,
-                    sources_include: str,
-                    sources_exclude: str) -> Dict[Path, List[Tuple[int, str]]]:
-    """
-    Liefert pro Datei eine Liste von (insert_line_1basiert, block).
-    """
-    inc_hdr = re.compile(headers_include)
-    exc_hdr = re.compile(headers_exclude)
-    inc_src = re.compile(sources_include)
-    exc_src = re.compile(sources_exclude)
+def ai_generate_comment(func: FuncInfo, impl: str, llm: str) -> CommentModel:
+    signature = (func.definition + func.argsstring).strip()
 
-    inserts: Dict[Path, List[Tuple[int, str]]] = {}
-    for fn in funcs:
-        # Only-undocumented?
-        if only_undocumented and fn.brief:
-            continue
+    agent = Agent(
+        ollama_model,
+        output_type=CommentModel,
+            system_prompt=(
+            "You are an experienced senior C++ software engineer. "
+            "Your job is to fill the fields of CommentModel for a single C++ function.\n"
+            "\n"
+            "INPUT YOU RECEIVE:\n"
+            "- C++ function signature\n"
+            "- Declared return type\n"
+            "- List of parameters (name + type)\n"
+            "- An excerpt of the implementation/body code\n"
+            "\n"
+            "YOUR OUTPUT MUST FOLLOW THESE RULES STRICTLY:\n"
+            "1) You ONLY fill the JSON fields of CommentModel: 'brief', 'details', 'params', "
+            "'returns', 'throws'.\n"
+            "2) NEVER include any C++ or Doxygen comment delimiters in any field:\n"
+            "   - Do NOT use '/*', '*/', '/**', '/*!', '///', '//' anywhere.\n"
+            "3) NEVER include Doxygen tags in any field:\n"
+            "   - Do NOT write '@brief', '\\brief', '@param', '\\param', '@return', '\\return', etc.\n"
+            "   - Just write natural language descriptions.\n"
+            "4) 'brief' is a single concise sentence describing what the function does.\n"
+            "5) 'details' (optional) may contain multiple sentences/paragraphs of plain text, "
+            "but no comment markers and no Doxygen tags.\n"
+            "6) 'params' is a map from parameter name to a short description. "
+            "Descriptions must NOT start with '\\param' or '@param', only text.\n"
+            "7) 'returns' (if non-void) should be a plain description of the return value "
+            "without any Doxygen tags.\n"
+            "8) If information is unknown or ambiguous (e.g. units, ownership), "
+            "you MUST explicitly write 'TODO: clarify ...' instead of guessing.\n"
+            "9) Never wrap anything in code fences or Markdown. Output is pure data for CommentModel.\n"
+            "\n"
+            "IMPORTANT: The final Doxygen comment block will be rendered by another component. "
+            "You ONLY provide raw text content for the fields, NOT full comment blocks.\n"
+        ),
+    )
 
-        # Zielpfad relativ zum Repo, falls nötig
-        fpath = Path(fn.file)
+    inp = {
+        "signature": signature,
+        "returns": func.returns or "",
+        "params": [{"name": n, "type": t or ""} for n, t in func.params],
+        "impl": impl,
+    }
+
+    try:
+        run = agent.run_sync(user_prompt=str(inp))
+        return run.output
+    except Exception as e:
+        print(f"AI comment generation error: {e}")
+        return CommentModel()
+
+
+# -----------------------------------------------------------------------------
+# Insert Comment
+# -----------------------------------------------------------------------------
+def apply(funcs: List[FuncInfo], repo_root: Path, llm: str, dry_run: bool, maximpl: int) -> int:
+    insert_map: Dict[Path, List[Tuple[int, str]]] = {}
+
+    num_comments = 0
+
+    # 1. Create stubs (always using AI)
+    for func in tqdm(funcs, desc="Generating comments"):
+        fpath = func.file
         if not fpath.is_absolute():
             fpath = (repo_root / fpath).resolve()
-
-        # Filter: headers/sources/both
-        if where == "headers" and not is_header(fpath):
-            continue
-        if where == "sources" and not is_source(fpath):
-            continue
-        if is_header(fpath):
-            s = str(fpath)
-            if not inc_hdr.search(s) or exc_hdr.search(s):
-                continue
-        elif is_source(fpath):
-            s = str(fpath)
-            if not inc_src.search(s) or exc_src.search(s):
-                continue
-        else:
-            # unbekannte Endung
-            continue
-
-        # Existiert die Datei im Repo?
         if not fpath.exists():
             continue
 
-        # Wir prüfen hier noch NICHT auf vorhandene Kommentare (machen wir file-weise).
-        block = make_doxygen_block(fn)
-        inserts.setdefault(fpath, []).append((fn.line, block))
+        # Ignore operators because they are usually too trivial
+        if func.name.startswith("operator"):
+            continue
 
-    # sortiere jede Dateiliste absteigend nach Zeile (unten -> oben)
-    for f, lst in inserts.items():
-        lst.sort(key=lambda x: x[0], reverse=True)
-    return inserts
+        # HACK: only use files whose path contains 'Angles'
+        if "Plane" != fpath.stem:
+            continue
 
-def apply_insertions(inserts: Dict[Path, List[Tuple[int, str]]],
-                     dry_run: bool,
-                     backup: bool) -> int:
-    """
-    Wendet die geplanten Einfügungen je Datei an; prüft idempotent gegen vorhandene Kommentare.
-    """
+        impl = extract_implementation(func, repo_root, max_chars=maximpl)
+        model = ai_generate_comment(func, impl, llm)
+        if model.brief == "MISSING":
+            continue
+        block = render_ai_block(model)
+
+        insert_map.setdefault(fpath, []).append((func.line, block))
+        num_comments += 1
+
+        #if num_comments > 5:
+        #    break
+
+    # 2. Insert comments
     total = 0
-    for fpath, items in inserts.items():
-        lines = read_file(fpath)
-        orig_lines = list(lines)
+    for path, items in tqdm(insert_map.items(), desc="Inserting comments"):
+        lines = read_file(path)
+        items.sort(key=lambda x: x[0], reverse=True)
+
         changed = False
-
-        for (line_1b, block) in items:
-            idx0 = line_1b - 1
-            if idx0 < 0 or idx0 > len(lines):
-                continue
-            if has_existing_doxygen(lines, idx0):
+        for line_1b, block in items:
+            idx = line_1b - 1  # Doxygen line of the function (0-based)
+            if idx < 0 or idx >= len(lines):
                 continue
 
-            # Einfügeposition: direkt oberhalb, ggf. leere Zeilen überspringen
-            insert_at = idx0
-            while insert_at > 0 and lines[insert_at - 1].strip() == "":
-                insert_at -= 1
-            new_segment = block.rstrip("\n").splitlines()
-            lines[insert_at:insert_at] = new_segment + [""]  # leere Zeile nach dem Block
+            if has_existing_doxygen(lines, idx):
+                continue
+
+            # We want the comment to land DIRECTLY above the function line:
+            comment_start = idx  # the block will be inserted here
+
+            # 1) If there's no empty line directly above, insert an empty line
+            if comment_start > 0 and lines[comment_start - 1].strip() != "":
+                lines.insert(comment_start, "")
+                comment_start += 1  # Comment moves down one line
+
+            # 2) Insert comment block (without additional empty line after!)
+            block_lines = block.splitlines()
+            lines[comment_start:comment_start] = block_lines
+
             changed = True
             total += 1
 
-        if changed:
-            if backup and not dry_run:
-                bak = fpath.with_suffix(fpath.suffix + ".bak")
-                write_file(bak, orig_lines)
-            if not dry_run:
-                write_file(fpath, lines)
+        if changed and not dry_run:
+            write_file(path, lines)
+
     return total
 
-# ----------------------------- CLI -----------------------------
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Fügt Doxygen-Stubs anhand von Doxygen-XML in C++-Dateien ein.")
-    #ap.add_argument("--xml-dir", required=True, help="Pfad zum Doxygen-XML-Ordner (z. B. build/xml).")
-    ap.add_argument("--xml-dir", default="docs-undocumented/xml/", help="Pfad zum Doxygen-XML-Ordner (z. B. build/xml).")    
-    ap.add_argument("--repo-root", default=".", help="Repository-Wurzel; wird für relative Pfade genutzt.")
-    ap.add_argument("--where", choices=["headers","sources","both"], default="headers",
-                    help="Ziel: nur Header, nur Quellen, oder beides (Standard: headers).")
-    ap.add_argument("--only-undocumented", action="store_true", default=True,
-                    help="Nur Funktionen ohne briefdescription (Standard: an).")
-    ap.add_argument("--all", dest="only_undocumented", action="store_false",
-                    help="Auch bereits dokumentierte Funktionen behandeln (nicht empfohlen).")
-    ap.add_argument("--headers-include", default=r".*\.(h|hpp|hh|hxx)$",
-                    help="Regex-Filter: Header einbeziehen.")
-    ap.add_argument("--headers-exclude", default=r"$a",
-                    help="Regex-Filter: Header ausschließen.")
-    ap.add_argument("--sources-include", default=r".*\.(c|cc|cpp|cxx)$",
-                    help="Regex-Filter: Quellen einbeziehen.")
-    ap.add_argument("--sources-exclude", default=r"$a",
-                    help="Regex-Filter: Quellen ausschließen.")
-    ap.add_argument("--prefer-declaration", action="store_true", default=True,
-                    help="Kommentar oberhalb der Deklaration einfügen (falls vorhanden).")
-    ap.add_argument("--prefer-definition", dest="prefer_declaration", action="store_false",
-                    help="Stattdessen oberhalb der Definition einfügen.")
-    ap.add_argument("--dry-run", action="store_true", help="Nur anzeigen, nichts schreiben.")
-    ap.add_argument("--apply", action="store_true", help="Dateien tatsächlich überschreiben.")
-    ap.add_argument("--backup", action="store_true", help="Vor dem Schreiben .bak-Datei anlegen.")
+# -----------------------------------------------------------------------------
+# CLI
+# -----------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--xml-dir", default="docs-undocumented/xml")
+    ap.add_argument("--repo-root", default=".")
+    ap.add_argument("--llm", default="ollama/gpt-oss:20b")
+    ap.add_argument("--max-impl", type=int, default=6000)
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
-    # if not args.dry_run and not args.apply:
-    #     print("Hinweis: Weder --dry-run noch --apply gesetzt. Starte im Dry-Run.")
-    #     args.dry_run = True
+    xml_dir = Path(args.xml_dir)
+    repo_root = Path(args.repo_root)
 
-    xml_dir = Path(args.xml_dir).resolve()
-    repo_root = Path(args.repo_root).resolve()
-
-    if not xml_dir.exists():
-        print(f"[ERR] XML-Ordner nicht gefunden: {xml_dir}", file=sys.stderr)
-        return 2
-
-    funcs = parse_doxygen_xml(xml_dir, prefer_decl=args.prefer_declaration)
-    if not funcs:
-        print("[WARN] Keine Funktionen in XML gefunden.")
-        return 0
-
-    inserts = plan_insertions(
-        funcs=funcs,
-        repo_root=repo_root,
-        where=args.where,
-        only_undocumented=args.only_undocumented,
-        headers_include=args.headers_include,
-        headers_exclude=args.headers_exclude,
-        sources_include=args.sources_include,
-        sources_exclude=args.sources_exclude,
+    funcs = parse_doxygen_xml(xml_dir, prefer_decl=True)
+    total = apply(
+        funcs,
+        repo_root,
+        llm=args.llm,
+        dry_run=False, #not args.apply,
+        maximpl=args.max_impl,
     )
 
-    planned = sum(len(v) for v in inserts.values())
-    print(f"Geplante Zieleinfügungen (vor Idempotenz-Check): {planned} in {len(inserts)} Dateien.")
+    print(f"Comments inserted: {total}")
 
-    total = apply_insertions(inserts, dry_run=args.dry_run, backup=args.backup)
-
-    print(f"Eingefügte Kommentarblöcke: {total} (idempotent).")
-    if args.dry_run:
-        print("Dry-Run abgeschlossen. Mit --apply anwenden.")
-    return 0
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
