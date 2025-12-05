@@ -12,7 +12,10 @@ Process:
 """
 
 import argparse
+import subprocess
+import shutil
 import os
+from pathlib import Path
 import re
 import sys
 from tqdm import tqdm
@@ -50,20 +53,51 @@ def extract_text(node: ET.Element) -> str:
     return "".join(node.itertext()).strip()
 
 def has_existing_doxygen(lines: List[str], decl_idx: int) -> bool:
+    """
+    Checks whether a Doxygen comment already exists for the declaration at decl_idx (0-based).
+
+    Supports:
+    - /// comments
+    - //! comments
+    - /** ... */ blocks
+    - /*! ... */ blocks
+    even when we are currently on the closing line '*/'.
+    """
     i = decl_idx - 1
+    # Skip empty lines directly above
     while i >= 0 and lines[i].strip() == "":
         i -= 1
     if i < 0:
         return False
-    if lines[i].lstrip().startswith("//!"):
+
+    s = lines[i].lstrip()
+
+    # 1) /// chain?
+    if s.startswith("///"):
         return True
-    if lines[i].lstrip().startswith("/*!"):
+    
+    # 2) //! Doxygen one-liner
+    if s.startswith("//!"):
         return True
-    if lines[i].lstrip().startswith("/**"):
+
+    # 3) Start of a Doxygen block?
+    if s.startswith("/**") or s.startswith("/*!"):
         return True
-    if lines[i].lstrip().startswith("///"):
-        return True
+
+    # 4) We might be on '*/' or a middle '* …' line.
+    #    In that case, go upward until the block start '/*' and check
+    #    if it's a Doxygen block.
+    if "*/" in s or s.startswith("*"):
+        j = i
+        while j >= 0 and "/*" not in lines[j]:
+            j -= 1
+        if j >= 0:
+            start = lines[j].lstrip()
+            if start.startswith("/**") or start.startswith("/*!"):
+                return True
+
     return False
+
 
 
 # -----------------------------------------------------------------------------
@@ -261,6 +295,8 @@ def ai_generate_comment(func: FuncInfo, impl: str, llm: str) -> CommentModel:
             "8) If information is unknown or ambiguous (e.g. units, ownership), "
             "you MUST explicitly write 'TODO: clarify ...' instead of guessing.\n"
             "9) Never wrap anything in code fences or Markdown. Output is pure data for CommentModel.\n"
+            "10) Never fill returns for a constructor or destructor.\n"
+            "11) Only fill throws if throw is called or it contains an assertation.\n"
             "\n"
             "IMPORTANT: The final Doxygen comment block will be rendered by another component. "
             "You ONLY provide raw text content for the fields, NOT full comment blocks.\n"
@@ -332,7 +368,7 @@ def cleanup_comments_above(lines: list[str], decl_idx: int) -> int:
             continue
 
         # normal // comment line (not Doxygen ///)
-        if s.startswith("//") and not s.startswith("///"):
+        if s.startswith("//") and not s.startswith("///") and not s.startswith("//!"):
             del lines[i]
             decl_idx -= 1
             i -= 1
@@ -429,9 +465,76 @@ def apply(funcs: List[FuncInfo], repo_root: Path, llm: str, dry_run: bool, maxim
 # -----------------------------------------------------------------------------
 # CLI
 # -----------------------------------------------------------------------------
+def run_doxygen(config_file: str,
+                doxygen_exe: str = "doxygen",
+                clean_xml: bool = True) -> None:
+    """
+    Runs doxygen with a specified configuration file.
+    Ensures that the XML output exists.
+    Aborts with RuntimeError if doxygen reports an error.
+    :param config_file: Path to the Doxyfile configuration (.cfg)
+    :param doxygen_exe: Path to doxygen.exe (or simply "doxygen" if in PATH)
+    :param clean_xml: Optional, deletes the XML folder before generation (recommended)
+    """
+
+    cfg = Path(config_file).resolve()
+    if not cfg.exists():
+        raise FileNotFoundError(f"Doxygen config file not found: {cfg}")
+
+    # Target directory from the Doxyfile
+    xml_output_dir = None
+    with cfg.open("r", encoding="utf-8") as f:
+        for line in f:
+            if line.strip().startswith("OUTPUT_DIRECTORY"):
+                xml_output_dir = line.split("=")[1].strip()
+            if line.strip().startswith("XML_OUTPUT"):
+                xml_subdir = line.split("=")[1].strip()
+
+    # Defaults, if not specified
+    xml_output_dir = Path(xml_output_dir or ".")
+    xml_subdir = xml_subdir or "xml"
+
+    xml_full_path = (xml_output_dir / xml_subdir).resolve()
+
+    # Delete old XML folder to avoid stale files
+    if clean_xml and xml_full_path.exists():
+        print(f"[Doxygen] Removing previous XML directory: {xml_full_path}")
+        shutil.rmtree(xml_full_path)
+
+    print(f"[Doxygen] Starting Doxygen with config: {cfg}")
+    print(f"[Doxygen] Output expected in: {xml_full_path}")
+
+    try:
+        completed = subprocess.run(
+            [doxygen_exe, str(cfg)],
+            capture_output=True,
+            text=True,
+            shell=False
+        )
+    except Exception as exc:
+        raise RuntimeError(f"Error starting Doxygen: {exc}") from exc
+
+    # Log output
+    if completed.stdout:
+        print("[Doxygen STDOUT]")
+        print(completed.stdout)
+    if completed.stderr:
+        print("[Doxygen STDERR]")
+        print(completed.stderr)
+
+    # Check for errors
+    if completed.returncode != 0:
+        raise RuntimeError(f"Doxygen failed (Exit {completed.returncode}).")
+
+    # Verify that XML was actually created
+    if not xml_full_path.exists() or not any(xml_full_path.iterdir()):
+        raise RuntimeError(f"Doxygen did not create XML data under {xml_full_path}")
+
+    print("[Doxygen] Successfully generated.\n")
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--xml-dir", default="docs-undocumented/xml")
+    ap.add_argument("--xml-dir", default="doxygen-xml/xml")
     ap.add_argument("--repo-root", default=".")
     ap.add_argument("--llm", default="ollama/gpt-oss:20b")
     ap.add_argument("--max-impl", type=int, default=6000)
@@ -441,6 +544,9 @@ def main():
 
     xml_dir = Path(args.xml_dir)
     repo_root = Path(args.repo_root)
+
+    print("Create Doxygen XML …")
+    run_doxygen("Doxyfile-xmlgen.cfg", doxygen_exe="doxygen.exe")
 
     funcs = parse_doxygen_xml(xml_dir, prefer_decl=True)
     total = apply(
