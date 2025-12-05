@@ -538,41 +538,128 @@ def strip_inline_non_doxygen_comment(line: str) -> str:
     return s
 
 
-def cleanup_comments_above(lines: list[str], decl_idx: int) -> int:
+def cleanup_comments_above(lines: list[str], idx: int, func_name: str) -> int:
     """
-    Deletes lines directly ABOVE the declaration if:
-    - they are simple // comments (but not /// Doxygen comments),
-    - or they are simple single-line /* ... */ comments (not /** or /*!).
+    Removes legacy non-Doxygen comment blocks *above* a function declaration/definition.
 
-    Returns the new index of the declaration line, since deletions
-    can cause lines to shift upward.
+    Patterns removed:
+        - Doom3-style banners:
+              /* ================= idPlane::Func ================ */
+              // ================= idPlane::Func =================
+        - Any multi-line /* ... */ block containing the function name
+        - Any multi-line /* ... */ block containing ASCII separators (=====, ----, ****)
+        - Single-line non-Doxygen comments containing the function name
+
+    Doxygen comments are preserved.
+
+    Returns the possibly updated index of the function line.
     """
-    i = decl_idx - 1
+
+    # 1. If already at the top, nothing to do
+    if idx <= 0:
+        return idx
+
+    # --------------------------------------------
+    # Helper: determines if a comment line is Doxygen
+    # --------------------------------------------
+    def is_doxygen_line(s: str) -> bool:
+        stripped = s.lstrip()
+        return stripped.startswith("/**") or stripped.startswith("/*!") or stripped.startswith("///") or stripped.startswith("//!")
+
+    # --------------------------------------------
+    # Helper: Doom-style banner detection
+    # --------------------------------------------
+    doom_banner_re = re.compile(
+        r"(=+|-+|\*+).*(%s).*(=+|-+|\*+)" % re.escape(func_name)
+    )
+
+    # --------------------------------------------
+    # Start scanning upward
+    # --------------------------------------------
+    i = idx - 1
+
     while i >= 0:
-        s = lines[i].strip()
-        if s == "":
-            # We keep empty lines (you can also delete them if you want)
+        line = lines[i].rstrip()
+
+        # Stop when we hit code or an empty line separating sections
+        if line.strip() == "":
             i -= 1
             continue
 
-        # normal // comment line (not Doxygen ///)
-        if s.startswith("//") and not s.startswith("///") and not s.startswith("//!"):
+        # STOP if we hit a Doxygen comment → do not remove
+        if is_doxygen_line(line):
+            break
+
+        # --------------------------------------------
+        # 1) Inline Doom3 banner on a single line
+        # --------------------------------------------
+        if doom_banner_re.search(line):
             del lines[i]
-            decl_idx -= 1
+            idx -= 1
             i -= 1
             continue
 
-        # single-line block comments /* ... */ (not /** / /*!)
-        if s.startswith("/*") and "*/" in s and not s.startswith("/**") and not s.startswith("/*!"):
+        # --------------------------------------------
+        # 2) Single-line non-Doxygen comment containing the func name
+        # --------------------------------------------
+        if (line.strip().startswith("//") or line.strip().startswith("/*")) \
+                and func_name in line \
+                and not is_doxygen_line(line):
+
             del lines[i]
-            decl_idx -= 1
+            idx -= 1
             i -= 1
             continue
 
-        # stop when we encounter code or Doxygen
-        break
+        # --------------------------------------------
+        # 3) Multi-line C block comment /* ... */
+        # --------------------------------------------
+        if "*/" in line and not is_doxygen_line(line):
+            # walk upward to find "/*"
+            end = i
+            start = i
 
-    return decl_idx
+            while start >= 0 and "/*" not in lines[start]:
+                start -= 1
+
+            if start < 0:
+                break  # malformed block
+
+            # check content for heuristics
+            block = "\n".join(lines[start:end+1])
+
+            remove_block = False
+
+            # a) function name inside?
+            if func_name in block:
+                remove_block = True
+
+            # b) or ASCII banner patterns?
+            if not remove_block:
+                if re.search(r"(=|-|\*){5,}", block):
+                    remove_block = True
+
+            # If flagged → delete block
+            if remove_block:
+                del lines[start:end+1]
+                removed_count = (end - start + 1)
+                idx -= removed_count
+                i = start - 1
+                continue
+
+            # otherwise keep the block
+            break
+
+        # --------------------------------------------
+        # If this line is not a comment at all → stop
+        # --------------------------------------------
+        if not line.strip().startswith(("//", "/*", "*" )):
+            break
+
+        i -= 1
+
+    return idx
+
 
 def _camel_to_words(name: str) -> str:
     # FooBar -> "foo bar"
@@ -580,8 +667,9 @@ def _camel_to_words(name: str) -> str:
     return s.lower()
 
 
-def apply(funcs: List[FuncInfo], repo_root: Path, llm: str, dry_run: bool, maximpl: int) -> int:
+def generate_doxygen_comments(funcs: List[FuncInfo], repo_root: Path, llm: str, dry_run: bool, maximpl: int) -> int:
     insert_map: Dict[Path, List[Tuple[int, str]]] = {}
+    impl_cleanup_map: Dict[Path, List[Tuple[int, str]]] = {}
 
     num_comments = 0
 
@@ -598,7 +686,10 @@ def apply(funcs: List[FuncInfo], repo_root: Path, llm: str, dry_run: bool, maxim
             continue
 
         # HACK: only use files whose path contains 'Angles'
-        if "Plane" != fpath.stem:
+        if 'Plane' != fpath.stem:
+            continue
+
+        if func.name != "HeightFit":
             continue
 
         impl = extract_implementation(func, repo_root, max_chars=maximpl)
@@ -609,9 +700,19 @@ def apply(funcs: List[FuncInfo], repo_root: Path, llm: str, dry_run: bool, maxim
         if model.brief == "MISSING":
             continue
         block = render_ai_block(model, trivial)
-
+        
         insert_map.setdefault(fpath, []).append((func.line, block))
         num_comments += 1
+
+        bodypath = func.bodyfile or func.file
+        if not bodypath.is_absolute():
+            bodypath = (repo_root / bodypath).resolve()
+
+        if not bodypath.exists():
+            continue
+
+        if fpath != bodypath:
+            impl_cleanup_map.setdefault(bodypath, []).append((func.bodystart, func.name))
 
         #if num_comments > 5:
         #    break
@@ -635,7 +736,7 @@ def apply(funcs: List[FuncInfo], repo_root: Path, llm: str, dry_run: bool, maxim
             lines[idx] = strip_inline_non_doxygen_comment(lines[idx])
 
             # 2) Clean up non-Doxygen comments directly above
-            idx = cleanup_comments_above(lines, idx)
+            idx = cleanup_comments_above(lines, idx, func.name)
 
             # 3) Insert comment directly above the function line
             comment_start = idx  # this is where the block will be inserted
@@ -651,6 +752,28 @@ def apply(funcs: List[FuncInfo], repo_root: Path, llm: str, dry_run: bool, maxim
 
             changed = True
             total += 1
+
+        if changed and not dry_run:
+            write_file(path, lines)
+
+    # 3. Clean up legacy autogenerated comments in implementation (.cpp) files
+    for path, items in tqdm(impl_cleanup_map.items(), desc="Cleaning impl comments"):
+        if not path.exists():
+            continue
+
+        lines = read_file(path)
+        # Again, process from bottom to top to avoid index shifting issues
+        items.sort(key=lambda x: x[0], reverse=True)
+
+        changed = False
+        for line_1b, func_name in items:
+            idx = line_1b - 1
+            if idx < 0 or idx >= len(lines):
+                continue
+
+            new_idx = cleanup_comments_above(lines, idx, func_name)
+            if new_idx != idx:
+                changed = True
 
         if changed and not dry_run:
             write_file(path, lines)
@@ -745,7 +868,7 @@ def main():
     run_doxygen("Doxyfile-xmlgen.cfg", doxygen_exe="doxygen.exe")
 
     funcs = parse_doxygen_xml(xml_dir, prefer_decl=True)
-    total = apply(
+    total = generate_doxygen_comments(
         funcs,
         repo_root,
         llm=args.llm,
