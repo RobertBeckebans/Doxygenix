@@ -217,6 +217,183 @@ def extract_implementation(func: FuncInfo, repo_root: Path, max_chars=6000) -> s
     return excerpt
 
 
+
+def _strip_comments(code: str) -> str:
+    # Roughly remove line and block comments
+    code = re.sub(r"//.*", "", code)
+    code = re.sub(r"/\*.*?\*/", "", code, flags=re.S)
+    return code
+
+def _looks_like_simple_return_body(func: FuncInfo, impl: str) -> bool:
+    """
+    Trivial getter, robust even for inline definitions like:
+        ID_INLINE const idVec3& idPlane::Normal() const
+        {
+            return *reinterpret_cast<const idVec3*>( &a );
+        }
+
+    Criteria:
+    - non-void return value
+    - no parameters
+    - body contains exactly ONE return statement
+    - otherwise only signature/macros/braces, no further logic
+    """
+    # 1) Must return something
+    if func.returns is None:
+        return False
+
+    # 2) No parameters -> classic getter
+    if any(name for name, _ in func.params):
+        return False
+
+    if not impl.strip():
+        return False
+
+    code = _strip_comments(impl)
+    raw_lines = code.splitlines()
+
+    # Remove empty lines and bare braces/semicolons
+    lines = []
+    for ln in raw_lines:
+        s = ln.strip()
+        if not s:
+            continue
+        if s in ("{", "}", ";"):
+            continue
+        lines.append(s)
+
+    saw_return = False
+
+    for ln in lines:
+        # 1) Return line?
+        if "return" in ln:
+            # only one return allowed
+            if saw_return:
+                return False
+
+            # should start at line beginning
+            m = re.match(r"^return\s+(.+);?$", ln)
+            if not m:
+                return False
+            expr = m.group(1).strip().rstrip(";").strip()
+            if not expr:
+                return False
+
+            # no operators/function calls etc.
+            # forbidden = set("()+-*/%&|^!?<>,:")
+            # if any(ch in forbidden for ch in expr):
+            #     return False
+
+            # no whitespaces in expression
+            if " " in expr or "\t" in expr:
+                return False
+
+            # simple member/this->member expression
+            if not re.match(r"^(this->)?[A-Za-z_]\w*(::[A-Za-z_]\w*)*$", expr):
+                return False
+
+            saw_return = True
+            continue
+
+        # 2) Allowed signature/macro lines
+        #    e.g., "ID_INLINE const idVec3& idPlane::Normal() const"
+        #    or just "ID_INLINE"
+        if func.name in ln and "(" in ln and ")" in ln:
+            # looks like function header -> ok
+            continue
+
+        if re.match(r"^[A-Z_][A-Z0-9_]*$", ln):
+            # pure macro line: ID_INLINE, FORCE_INLINE, etc.
+            continue
+
+        # anything else means additional logic -> not a trivial getter
+        return False
+
+    return saw_return
+
+def is_trivial_getter_from_signature(func: FuncInfo) -> bool:
+    if func.returns is None:
+        return False
+    if any(name for name, _ in func.params):
+        return False
+    if "::" not in func.definition:
+        return False
+
+    sig = (func.definition + " " + func.argsstring).strip()
+    is_const = " const" in sig or sig.endswith("const")
+    if not is_const:
+        return False
+
+    name = func.name
+    if name.startswith("Get") and len(name) > 3:
+        return True
+    if name.startswith("Is") and len(name) > 2:
+        return True
+    if name.startswith("Has") and len(name) > 3:
+        return True
+    if name.startswith("To") and len(name) > 2:
+        return True
+
+    return False
+
+def is_trivial_getter(func: FuncInfo, impl: str) -> bool:
+    if _looks_like_simple_return_body(func, impl):
+        return True
+    return is_trivial_getter_from_signature(func)
+
+
+def is_trivial_setter(func: FuncInfo, impl: str) -> bool:
+    """
+
+
+
+
+    Heuristics for trivial setters:
+    - void return value (or None in FuncInfo)
+    - exactly one parameter
+    - body consists of exactly one assignment 'member = param;'
+    """
+
+    # Return value: None in FuncInfo means "void"
+    if func.returns not in (None, "void", "void "):
+        return False
+
+    if len(func.params) != 1:
+        return False
+
+    pname, _ptype = func.params[0]
+    if not pname:
+        return False
+
+    if not impl.strip():
+        return False
+
+    code = _strip_comments(impl)
+    lines = [ln.strip() for ln in code.splitlines()]
+    body_lines = [ln for ln in lines if ln and ln not in ("{", "}", ";")]
+
+    if len(body_lines) != 1:
+        return False
+
+    line = body_lines[0]
+    if not line.endswith(";"):
+        return False
+    line = line[:-1].strip()
+
+    if "=" not in line:
+        return False
+    lhs, rhs = [x.strip() for x in line.split("=", 1)]
+    if rhs != pname:
+        return False
+
+
+    # LHS should be a simple member expression
+    if any(ch in lhs for ch in "()+-*/%&|^!?<>,: "):
+        return False
+
+    return True
+
+
 # -----------------------------------------------------------------------------
 # Pydantic AI Comment Generator
 # -----------------------------------------------------------------------------
@@ -239,7 +416,10 @@ class CommentModel(BaseModel):
     throws: Optional[str] = None
 
 
-def render_ai_block(model: CommentModel) -> str:
+def render_ai_block(model: CommentModel, trivial: bool) -> str:
+    if trivial:
+        return f"\t//! {model.brief}"
+    
     lines = ["\t/*!"]
     lines.append(f"\t\t\\brief {model.brief}")
 
@@ -261,7 +441,7 @@ def render_ai_block(model: CommentModel) -> str:
     return "\n".join(lines) + "\n"
 
 
-def ai_generate_comment(func: FuncInfo, impl: str, llm: str) -> CommentModel:
+def ai_generate_comment(func: FuncInfo, impl: str, llm: str, trivial: bool) -> CommentModel:
     signature = (func.definition + func.argsstring).strip()
 
     agent = Agent(
@@ -272,6 +452,7 @@ def ai_generate_comment(func: FuncInfo, impl: str, llm: str) -> CommentModel:
             "Your job is to fill the fields of CommentModel for a single C++ function.\n"
             "\n"
             "INPUT YOU RECEIVE:\n"
+            "- mode: 'full' or 'trivial'\n"
             "- C++ function signature\n"
             "- Declared return type\n"
             "- List of parameters (name + type)\n"
@@ -297,6 +478,12 @@ def ai_generate_comment(func: FuncInfo, impl: str, llm: str) -> CommentModel:
             "9) Never wrap anything in code fences or Markdown. Output is pure data for CommentModel.\n"
             "10) Never fill returns for a constructor or destructor.\n"
             "11) Only fill throws if throw is called or it contains an assertation.\n"
+            "12) If mode == 'trivial':\n"
+            "   - Fill ONLY 'brief' with a single clear sentence.\n"
+            "   - All other fields must remain empty (defaults).\n"
+            "13) If mode == 'full':\n"
+            "   - Fill brief and – if sensible – details, params, returns, throws, pre, post, threadsafety.\n"
+            "   - No generic phrases, no repetition of the signature in words.\n"
             "\n"
             "IMPORTANT: The final Doxygen comment block will be rendered by another component. "
             "You ONLY provide raw text content for the fields, NOT full comment blocks.\n"
@@ -304,6 +491,7 @@ def ai_generate_comment(func: FuncInfo, impl: str, llm: str) -> CommentModel:
     )
 
     inp = {
+        "mode": "trivial" if trivial else "full",
         "signature": signature,
         "returns": func.returns or "",
         "params": [{"name": n, "type": t or ""} for n, t in func.params],
@@ -386,6 +574,11 @@ def cleanup_comments_above(lines: list[str], decl_idx: int) -> int:
 
     return decl_idx
 
+def _camel_to_words(name: str) -> str:
+    # FooBar -> "foo bar"
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
+    return s.lower()
+
 
 def apply(funcs: List[FuncInfo], repo_root: Path, llm: str, dry_run: bool, maximpl: int) -> int:
     insert_map: Dict[Path, List[Tuple[int, str]]] = {}
@@ -409,10 +602,13 @@ def apply(funcs: List[FuncInfo], repo_root: Path, llm: str, dry_run: bool, maxim
             continue
 
         impl = extract_implementation(func, repo_root, max_chars=maximpl)
-        model = ai_generate_comment(func, impl, llm)
+
+        trivial = is_trivial_getter(func, impl) or is_trivial_setter(func, impl)
+        
+        model = ai_generate_comment(func, impl, llm, trivial)
         if model.brief == "MISSING":
             continue
-        block = render_ai_block(model)
+        block = render_ai_block(model, trivial)
 
         insert_map.setdefault(fpath, []).append((func.line, block))
         num_comments += 1
