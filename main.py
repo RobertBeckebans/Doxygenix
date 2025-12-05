@@ -55,9 +55,13 @@ def has_existing_doxygen(lines: List[str], decl_idx: int) -> bool:
         i -= 1
     if i < 0:
         return False
-    if lines[i].lstrip().startswith("///"):
+    if lines[i].lstrip().startswith("//!"):
+        return True
+    if lines[i].lstrip().startswith("/*!"):
         return True
     if lines[i].lstrip().startswith("/**"):
+        return True
+    if lines[i].lstrip().startswith("///"):
         return True
     return False
 
@@ -180,17 +184,18 @@ def extract_implementation(func: FuncInfo, repo_root: Path, max_chars=6000) -> s
 
 
 # -----------------------------------------------------------------------------
-# Pydantic AI
+# Pydantic AI Comment Generator
 # -----------------------------------------------------------------------------
 ollama_model = OpenAIChatModel(
     model_name="gpt-oss:20b",
+    #model_name="qwen3-coder",
     provider=OllamaProvider(base_url='http://localhost:11434/v1'),
 )
 
-llama_cpp_model = OpenAIChatModel(
-    model_name="gpt-oss:20b", # does not matter
-    provider=OpenAIProvider(base_url='http://localhost:8080/v1'),
-)
+# llama_cpp_model = OpenAIChatModel(
+#     model_name="gpt-oss:20b", # does not matter
+#     provider=OpenAIProvider(base_url='http://localhost:8080/v1'),
+# )
 
 class CommentModel(BaseModel):
     brief: str = "MISSING"
@@ -205,6 +210,7 @@ def render_ai_block(model: CommentModel) -> str:
     lines.append(f"\t\t\\brief {model.brief}")
 
     if model.details:
+        lines.append("")
         for ln in model.details.split("\n"):
             lines.append(f"\t\t{ln}")
         lines.append("")
@@ -279,6 +285,72 @@ def ai_generate_comment(func: FuncInfo, impl: str, llm: str) -> CommentModel:
 # -----------------------------------------------------------------------------
 # Insert Comment
 # -----------------------------------------------------------------------------
+def strip_inline_non_doxygen_comment(line: str) -> str:
+    """
+    Removes simple inline comments on the same line
+    that are not Doxygen comments.
+    - // ... (but not ///)
+    - /* ... */ on the same line (but not /** or /*!)
+    """
+    s = line
+
+    # First remove inline // (not ///)
+    idx = s.find("//")
+    if idx != -1:
+        # check if it doesn't start with '///'
+        prefix = s[:idx]
+        if not s.lstrip().startswith("///"):
+            s = s[:idx].rstrip()
+
+    # Then simple /* ... */ on the same line (not /** or /*!)
+    idx2 = s.find("/*")
+    if idx2 != -1:
+        after = s[idx2:]
+        if "*/" in after:
+            # ensure it's not /** or /*!
+            if not after.startswith("/**") and not after.startswith("/*!"):
+                s = s[:idx2].rstrip()
+
+    return s
+
+
+def cleanup_comments_above(lines: list[str], decl_idx: int) -> int:
+    """
+    Deletes lines directly ABOVE the declaration if:
+    - they are simple // comments (but not /// Doxygen comments),
+    - or they are simple single-line /* ... */ comments (not /** or /*!).
+
+    Returns the new index of the declaration line, since deletions
+    can cause lines to shift upward.
+    """
+    i = decl_idx - 1
+    while i >= 0:
+        s = lines[i].strip()
+        if s == "":
+            # We keep empty lines (you can also delete them if you want)
+            i -= 1
+            continue
+
+        # normal // comment line (not Doxygen ///)
+        if s.startswith("//") and not s.startswith("///"):
+            del lines[i]
+            decl_idx -= 1
+            i -= 1
+            continue
+
+        # single-line block comments /* ... */ (not /** / /*!)
+        if s.startswith("/*") and "*/" in s and not s.startswith("/**") and not s.startswith("/*!"):
+            del lines[i]
+            decl_idx -= 1
+            i -= 1
+            continue
+
+        # stop when we encounter code or Doxygen
+        break
+
+    return decl_idx
+
+
 def apply(funcs: List[FuncInfo], repo_root: Path, llm: str, dry_run: bool, maximpl: int) -> int:
     insert_map: Dict[Path, List[Tuple[int, str]]] = {}
 
@@ -327,15 +399,21 @@ def apply(funcs: List[FuncInfo], repo_root: Path, llm: str, dry_run: bool, maxim
             if has_existing_doxygen(lines, idx):
                 continue
 
-            # We want the comment to land DIRECTLY above the function line:
-            comment_start = idx  # the block will be inserted here
+            # 1) Remove inline comments on the declaration line
+            lines[idx] = strip_inline_non_doxygen_comment(lines[idx])
 
-            # 1) If there's no empty line directly above, insert an empty line
+            # 2) Clean up non-Doxygen comments directly above
+            idx = cleanup_comments_above(lines, idx)
+
+            # 3) Insert comment directly above the function line
+            comment_start = idx  # this is where the block will be inserted
+
+            # 4) If there's no empty line directly above, insert an empty line
             if comment_start > 0 and lines[comment_start - 1].strip() != "":
                 lines.insert(comment_start, "")
                 comment_start += 1  # Comment moves down one line
 
-            # 2) Insert comment block (without additional empty line after!)
+            # 5) Insert comment block (without additional empty line after!)
             block_lines = block.splitlines()
             lines[comment_start:comment_start] = block_lines
 
