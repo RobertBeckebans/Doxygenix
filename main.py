@@ -732,11 +732,11 @@ def find_declaration_line_for_body(
             i -= 1
             continue
 
-        # Zuerst nach qualifiziertem Namen suchen
+        # Search for qualified name
         if func_id in stripped and "(" in stripped:
             return i
 
-        # Fallback: nackter Name + '('
+        # Fallback: unqualified name + '('
         if short_name in stripped and "(" in stripped:
             return i
 
@@ -746,24 +746,45 @@ def find_declaration_line_for_body(
 
 def cleanup_comments_above(lines: list[str], idx: int, func_id: str, allow_skip_doxygen: bool = False) -> int:
     """
-    func_id ist idealerweise sowas wie "idParallelJobList::AddJob".
-    Wir leiten daraus zusätzlich den nackten Namen ab.
+    Removes legacy non-Doxygen comment blocks *above* a function declaration/definition.
+
+    Patterns removed:
+        - Doom3-style banners:
+              /* ================= idPlane::Func ================ */
+              // ================= idPlane::Func =================
+        - Any multi-line /* ... */ block containing the function name
+        - Any multi-line /* ... */ block containing ASCII separators (=====, ----, ****)
+        - Single-line non-Doxygen comments containing the function name
+
+    Doxygen comments are preserved, depending on allow_skip_doxygen
+
+    Returns the possibly updated index of the function line.
     """
 
+    # If already at the top, nothing to do
     if idx <= 0:
         return idx
 
     short_name = func_id.split("::")[-1] if "::" in func_id else func_id
 
+	# --------------------------------------------
+    # Helper: determines if a comment line is Doxygen
+    # --------------------------------------------
     def is_doxygen_line(s: str) -> bool:
         stripped = s.lstrip()
         return stripped.startswith("/**") or stripped.startswith("/*!") \
             or stripped.startswith("///") or stripped.startswith("//!")
 
+	# --------------------------------------------
+    # Helper: Doom-style banner detection
+    # --------------------------------------------
     doom_banner_re = re.compile(
         r"(=+|-+|\*+).*(%s).*(=+|-+|\*+)" % re.escape(func_id)
     )
 
+    # --------------------------------------------
+    # Start scanning upward
+    # --------------------------------------------
     i = idx - 1
     while i >= 0:
         line = lines[i].rstrip()
@@ -778,14 +799,18 @@ def cleanup_comments_above(lines: list[str], idx: int, func_id: str, allow_skip_
             i -= 1
             continue
 
-        # 1) Doom-Banner mit qualifiziertem Namen
+        # --------------------------------------------
+        # 1) Inline Doom3 banner on a single line
+        # --------------------------------------------
         if doom_banner_re.search(line):
             del lines[i]
             idx -= 1
             i -= 1
             continue
 
-        # 2) Single-line Kommentar mit Func-ID ODER nacktem Namen
+        # --------------------------------------------
+        # 2) Single-line comment containing the func_id or pure function name
+        # --------------------------------------------
         if (line.strip().startswith("//") or line.strip().startswith("/*")) \
             and not is_doxygen_line(line) \
             and (func_id in line or short_name in line):
@@ -795,8 +820,10 @@ def cleanup_comments_above(lines: list[str], idx: int, func_id: str, allow_skip_
             i -= 1
             continue
 
-        # 3) Multi-line /* ... */-Block → komplett einsammeln und checken,
-        #    ob entweder func_id oder short_name drin vorkommt
+		# --------------------------------------------
+        # 3) Multi-line /* ... */ block → fully collect and check if either
+        #    func_id or short_name is present
+        # --------------------------------------------
         if line.strip().startswith("*/") or line.strip().startswith("*"):
             end = i
             start = i
@@ -811,6 +838,7 @@ def cleanup_comments_above(lines: list[str], idx: int, func_id: str, allow_skip_
                     idx -= removed_count
                     i = start - 1
                     continue
+			# If this line is not a comment at all → stop
             break
 
         if not line.strip().startswith(("//", "/*", "*")):
@@ -822,17 +850,17 @@ def cleanup_comments_above(lines: list[str], idx: int, func_id: str, allow_skip_
 
 def remove_doxygen_block_above(lines: List[str], decl_idx: int) -> int:
     """
-    Entfernt einen Doxygen-Kommentar direkt oberhalb von decl_idx (0-based).
-    Unterstützt:
-      - ///, //! - Ketten
-      - /** ... */, /*! ... */ - Blöcke
-    Gibt den neuen Index der Deklarationszeile zurück.
+    Removes a Doxygen comment directly above decl_idx (0-based).
+    Supports:
+      - ///, //! - chains
+      - /** ... */, /*! ... */ - blocks
+    Returns the new index of the declaration line.
     """
     i = decl_idx - 1
     if i < 0:
         return decl_idx
 
-    # wie has_existing_doxygen: leere Zeilen überspringen
+    # like has_existing_doxygen: skip empty lines
     while i >= 0 and lines[i].strip() == "":
         i -= 1
     if i < 0:
@@ -840,11 +868,11 @@ def remove_doxygen_block_above(lines: List[str], decl_idx: int) -> int:
 
     s = lines[i].lstrip()
 
-    # 1) line-basierte Doxygen-Kommentare (///, //!)
+    # 1) line-based Doxygen comments (///, //!)
     if s.startswith("///") or s.startswith("//!"):
         end = i
         start = i
-        # nach oben sammeln, solange ebenfalls Doxygen-Line-Kommentare
+        # collect upwards as long as there are also Doxygen line comments
         while start - 1 >= 0:
             prev = lines[start - 1].lstrip()
             if prev.startswith("///") or prev.startswith("//!"):
@@ -855,7 +883,7 @@ def remove_doxygen_block_above(lines: List[str], decl_idx: int) -> int:
         removed = end - start + 1
         return decl_idx - removed
 
-    # 2) Block-Doxygen – wir stehen evtl. auf '*/' oder einer '*'-Zeile
+    # 2) Block Doxygen – we may be on '*/' or a '*' line
     if "*/" in s or s.startswith("*"):
         end = i
         j = i
@@ -869,7 +897,7 @@ def remove_doxygen_block_above(lines: List[str], decl_idx: int) -> int:
                 removed = end - start + 1
                 return decl_idx - removed
 
-    # 3) Block-Doxygen – wir stehen direkt auf '/**' oder '/*!'
+    # 3) Block Doxygen – we are directly on '/**' or '/*!'
     if s.startswith("/**") or s.startswith("/*!"):
         start = i
         j = i
