@@ -219,6 +219,142 @@ def extract_implementation(func: FuncInfo, repo_root: Path, max_chars=6000) -> s
 
     return excerpt
 
+def extract_inline_comment(line: str) -> str:
+    """
+    Extracts a comment that appears on the same line behind code.
+    Supports //, ///, //! as well as /* ... */ at the end of the line.
+    """
+    # prefer Doxygen variants
+    for marker in ("///", "//!"):
+        pos = line.find(marker)
+        if pos != -1:
+            return line[pos:].rstrip("\n")
+
+    # normal // comment
+    pos = line.find("//")
+    if pos != -1:
+        return line[pos:].rstrip("\n")
+
+    # simple block comment at the end of line
+    pos = line.find("/*")
+    if pos != -1:
+        return line[pos:].rstrip("\n")
+
+    return ""
+
+def extract_trailing_comment_lines(lines: list[str], idx: int) -> str:
+    """
+    Collects pure comment lines directly underneath the declaration line idx.
+    Stops once something 'real' (code) appears or a block is complete.
+    """
+    collected: list[str] = []
+    i = idx + 1
+    started = False
+
+    while i < len(lines):
+        line = lines[i].rstrip("\n")
+        stripped = line.lstrip()
+
+        if not stripped:
+            # Empty lines:
+            if started:
+                # after start, an empty line separates from the rest
+                break
+            i += 1
+            continue
+
+        # pure comment lines (Doxygen or normal)
+        if stripped.startswith("///") or stripped.startswith("//!") or stripped.startswith("///<") or stripped.startswith("//!<"):
+            collected.append(line)
+            started = True
+            i += 1
+            continue
+
+        # block comment underneath
+        if stripped.startswith("/*") or stripped.startswith("/**"):
+            started = True
+            collected.append(line)
+            i += 1
+            # collect the whole block
+            while i < len(lines):
+                line2 = lines[i].rstrip("\n")
+                collected.append(line2)
+                if "*/" in line2:
+                    i += 1
+                    break
+                i += 1
+            break
+
+        # anything else (code) → stop
+        break
+
+        i += 1
+
+    return "\n".join(collected)
+
+
+def extract_comment_block_above(lines: list[str], idx: int) -> str:
+    """
+    Collects contiguous comment lines directly above idx (function line).
+    Supports //, /* ... */, /** ... */.
+    """
+    i = idx - 1
+    collected: list[str] = []
+
+    in_block = False
+
+    while i >= 0:
+        line = lines[i].rstrip("\n")
+
+        # Empty lines between comment and function are still allowed
+        if not line.strip():
+            if collected:
+                # we already have something, an empty line separates from the rest
+                break
+            i -= 1
+            continue
+
+        # Block comments
+        if "*/" in line:
+            in_block = True
+            collected.append(line)
+            i -= 1
+            continue
+
+        if in_block:
+            collected.append(line)
+            if "/*" in line:
+                # block complete
+                break
+            i -= 1
+            continue
+
+        # Line comments (//)
+        stripped = line.lstrip()
+        if stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("/**"):
+            collected.append(line)
+            i -= 1
+            continue
+
+        # anything else (code) → stop
+        break
+
+    collected.reverse()
+    return "\n".join(collected)
+
+def extract_comments_for_declaration(lines: list[str], idx: int) -> str:
+    """
+    Kombiniert:
+    - Kommentarblock direkt oberhalb der Funktionszeile
+    - Inline-Kommentar in der Funktionszeile selbst
+    - Doxygen-/Kommentarzeilen direkt unterhalb
+    """
+    above = extract_comment_block_above(lines, idx)
+    inline = extract_inline_comment(lines[idx])
+    trailing = extract_trailing_comment_lines(lines, idx)
+
+    parts = [p for p in (above, inline, trailing) if p and p.strip()]
+    return "\n".join(parts)
 
 
 def _strip_comments(code: str) -> str:
@@ -347,10 +483,6 @@ def is_trivial_getter(func: FuncInfo, impl: str) -> bool:
 
 def is_trivial_setter(func: FuncInfo, impl: str) -> bool:
     """
-
-
-
-
     Heuristics for trivial setters:
     - void return value (or None in FuncInfo)
     - exactly one parameter
@@ -444,7 +576,7 @@ def render_ai_block(model: CommentModel, trivial: bool) -> str:
     return "\n".join(lines) + "\n"
 
 
-def ai_generate_comment(func: FuncInfo, impl: str, llm: str, trivial: bool) -> CommentModel:
+def ai_generate_comment(func: FuncInfo, impl: str, llm: str, trivial: bool, original_comment: str | None = None) -> CommentModel:
     signature = (func.definition + func.argsstring).strip()
 
     agent = Agent(
@@ -487,6 +619,7 @@ def ai_generate_comment(func: FuncInfo, impl: str, llm: str, trivial: bool) -> C
             "13) If mode == 'full':\n"
             "   - Fill brief and – if sensible – details, params, returns, throws, pre, post, threadsafety.\n"
             "   - No generic phrases, no repetition of the signature in words.\n"
+            "14) If you have get an original_comment than consider it as a viable source for your new comment.\n"
             "\n"
             "IMPORTANT: The final Doxygen comment block will be rendered by another component. "
             "You ONLY provide raw text content for the fields, NOT full comment blocks.\n"
@@ -499,6 +632,7 @@ def ai_generate_comment(func: FuncInfo, impl: str, llm: str, trivial: bool) -> C
         "returns": func.returns or "",
         "params": [{"name": n, "type": t or ""} for n, t in func.params],
         "impl": impl,
+        "original_comment": original_comment or "<none>"
     }
 
     try:
@@ -661,6 +795,31 @@ def cleanup_comments_above(lines: list[str], idx: int, func_name: str) -> int:
 
         i -= 1
 
+    # --------------------------------------------
+    # Fallback: simply remove the non-Doxygen comment block directly above the function
+    # --------------------------------------------
+    j = idx - 1
+    if j >= 0:
+        start = j
+        # scan upward until we hit a non-comment line
+        while start >= 0:
+            s = lines[start].lstrip()
+            if not s:
+                # empty line separates from rest
+                break
+            # only "normal" comments (not Doxygen)
+            if (s.startswith("//") or s.startswith("/*") or s.startswith("*")) and not is_doxygen_line(s):
+                start -= 1
+                continue
+            break
+
+        start += 1  # one line back, because we fell into the first non-comment line
+        if start <= j:
+            # delete everything between start and idx (exclusive)
+            del lines[start:idx]
+            removed = idx - start
+            idx -= removed
+
     return idx
 
 
@@ -747,7 +906,14 @@ def generate_doxygen_comments(
             continue
 
         # HACK: only use files whose path contains 'Angles'
-        if 'Plane' != fpath.stem and 'Str' != fpath.stem and 'Vector' != fpath.stem and 'BTree' != fpath.stem:
+        if (
+            "Plane" != fpath.stem
+            and "Str" != fpath.stem
+            and "Vector" != fpath.stem
+            and "BTree" != fpath.stem
+            and "ParallelJobList" != fpath.stem
+            and "Timer" != fpath.stem
+        ):
             continue
 
         #if func.name != "HeightFit":
@@ -800,10 +966,22 @@ def generate_doxygen_comments(
     # ----------------------------------
     # 2. Generate AI comments (slow)
     # ----------------------------------
-    for func, impl, fpath, bodypath in tqdm(ai_candidates, desc="AI generating comments"):
+    progressbar = tqdm(ai_candidates, desc="AI generating comments")
+    for func, impl, fpath, bodypath in progressbar:
+        progressbar.set_postfix(func=func.name)
+
         trivial = is_trivial_getter(func, impl) or is_trivial_setter(func, impl)
+
+        lines = read_file(fpath)
+        idx = max(0, min(func.line - 1, len(lines) - 1))
+        orig_comment = extract_comments_for_declaration(lines, idx)
+        if not orig_comment.strip():
+            orig_comment = None
+
+        #if orig_comment:
+        #    print(f"func {func.name} - original comment: {orig_comment}\n")
         
-        model = ai_generate_comment(func, impl, llm, trivial)
+        model = ai_generate_comment(func, impl, llm, trivial, orig_comment)
         if model.brief == "MISSING":
             continue
         block = render_ai_block(model, trivial)
