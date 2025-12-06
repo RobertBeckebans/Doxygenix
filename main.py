@@ -846,6 +846,31 @@ def cleanup_comments_above(lines: list[str], idx: int, func_id: str, allow_skip_
 
         i -= 1
 
+    # --------------------------------------------
+    # Fallback: simply remove the non-Doxygen comment block directly above the function
+    # --------------------------------------------
+    j = idx - 1
+    if j >= 0:
+        start = j
+        # scan upward until we hit a non-comment line
+        while start >= 0:
+            s = lines[start].lstrip()
+            if not s:
+                # empty line separates from rest
+                break
+            # only "normal" comments (not Doxygen)
+            if (s.startswith("//") or s.startswith("/*") or s.startswith("*")) and not is_doxygen_line(s):
+                start -= 1
+                continue
+            break
+
+        start += 1  # one line back, because we fell into the first non-comment line
+        if start <= j:
+            # delete everything between start and idx (exclusive)
+            del lines[start:idx]
+            removed = idx - start
+            idx -= removed
+
     return idx
 
 def remove_doxygen_block_above(lines: List[str], decl_idx: int) -> int:
@@ -936,7 +961,8 @@ def compute_normalized_body_hash(impl: str) -> str:
 
 def make_func_key(func: FuncInfo, func_id: str) -> str:
     # As stable and unique as possible
-    return f"{func.file}:{func_id}:{func.definition}{func.argsstring}"
+    #return f"{func.file}:{func_id}:{func.definition}{func.argsstring}"
+    return f"{func.definition}{func.argsstring}"
 
 
 class FunctionCacheEntry(BaseModel):
@@ -993,6 +1019,9 @@ def generate_doxygen_comments(
         if func.name.startswith("operator"):
             continue
 
+        if func.name == "va":
+            continue
+
         # HACK: only use files whose path contains 'Angles'
         if (
             "Plane" != fpath.stem
@@ -1001,6 +1030,8 @@ def generate_doxygen_comments(
             and "BTree" != fpath.stem
             and "ParallelJobList" != fpath.stem
             and "Timer" != fpath.stem
+            and "Parser" != fpath.stem
+            and "Dict" != fpath.stem
         ):
             continue
 
@@ -1048,7 +1079,7 @@ def generate_doxygen_comments(
         if not bodypath.is_absolute():
             bodypath = (repo_root / bodypath).resolve()
 
-        ai_candidates.append((func, func_id, impl, fpath, bodypath))
+        ai_candidates.append((func, func_id, func_key, impl, fpath, bodypath, body_hash))
 
 
 
@@ -1056,7 +1087,7 @@ def generate_doxygen_comments(
     # 2. Generate AI comments (slow)
     # ----------------------------------
     progressbar = tqdm(ai_candidates, desc="AI generating comments")
-    for func, func_id, impl, fpath, bodypath in progressbar:
+    for func, func_id, func_key, impl, fpath, bodypath, body_hash in progressbar:
         progressbar.set_postfix(func=func_id)
 
         trivial = is_trivial_getter(func, impl) or is_trivial_setter(func, impl)
@@ -1119,7 +1150,7 @@ def generate_doxygen_comments(
             lines[idx] = strip_inline_non_doxygen_comment(lines[idx])
 
             # 2) Clean up non-Doxygen comments directly above
-            idx = cleanup_comments_above(lines, idx, func.name)
+            idx = cleanup_comments_above(lines, idx, func_id)
 
             # 3) Insert comment directly above the function line
             comment_start = idx  # this is where the block will be inserted
