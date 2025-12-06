@@ -120,6 +120,41 @@ class FuncInfo:
     returns: Optional[str]
     brief: str
 
+def get_func_identifier(func: FuncInfo) -> str:
+    """
+    Liefert einen stabilen Identifier für die Funktion, z.B.
+        "idParallelJobList::AddJob"
+    aus der Doxygen-Definition + argsstring.
+
+    Fallback ist der nackte Funktionsname ("AddJob").
+
+    Beispiele:
+
+    definition = "void idParallelJobList::AddJob"
+    → ident = "idParallelJobList::AddJob"
+
+    definition = "ID_INLINE uint64 idParallelJobList::GetWaitTimeMicroSec() const"
+    → ident = "idParallelJobList::GetWaitTimeMicroSec"
+
+    definition = "void SomeFreeFunc"
+    → ident = "SomeFreeFunc"
+    """
+    sig = (func.definition + func.argsstring).strip()
+    if not sig:
+        return func.name
+
+    # alles vor der ersten Klammer nehmen
+    head = sig.split("(", 1)[0]
+    head = head.strip()
+    if not head:
+        return func.name
+
+    # letztes Token ist meistens "Class::Func" oder "Func"
+    parts = head.split()
+    ident = parts[-1]
+
+    # falls irgendwas schiefgeht, wenigstens der nackte Name
+    return ident or func.name
 
 # -----------------------------------------------------------------------------
 # XML Parser
@@ -675,152 +710,177 @@ def strip_inline_non_doxygen_comment(line: str) -> str:
     return s
 
 
-def cleanup_comments_above(lines: list[str], idx: int, func_name: str) -> int:
+def find_declaration_line_for_body(
+    lines: list[str],
+    start_idx: int,
+    func_id: str,
+    max_search_up: int = 40,
+) -> int:
+    short_name = func_id.split("::")[-1] if "::" in func_id else func_id
+    i = start_idx
+    limit = max(start_idx - max_search_up, -1)
+
+    while i > limit:
+        line = lines[i].rstrip("\n")
+        stripped = line.strip()
+
+        if not stripped:
+            i -= 1
+            continue
+
+        if stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*"):
+            i -= 1
+            continue
+
+        # Zuerst nach qualifiziertem Namen suchen
+        if func_id in stripped and "(" in stripped:
+            return i
+
+        # Fallback: nackter Name + '('
+        if short_name in stripped and "(" in stripped:
+            return i
+
+        i -= 1
+
+    return start_idx
+
+def cleanup_comments_above(lines: list[str], idx: int, func_id: str, allow_skip_doxygen: bool = False) -> int:
     """
-    Removes legacy non-Doxygen comment blocks *above* a function declaration/definition.
-
-    Patterns removed:
-        - Doom3-style banners:
-              /* ================= idPlane::Func ================ */
-              // ================= idPlane::Func =================
-        - Any multi-line /* ... */ block containing the function name
-        - Any multi-line /* ... */ block containing ASCII separators (=====, ----, ****)
-        - Single-line non-Doxygen comments containing the function name
-
-    Doxygen comments are preserved.
-
-    Returns the possibly updated index of the function line.
+    func_id ist idealerweise sowas wie "idParallelJobList::AddJob".
+    Wir leiten daraus zusätzlich den nackten Namen ab.
     """
 
-    # 1. If already at the top, nothing to do
     if idx <= 0:
         return idx
 
-    # --------------------------------------------
-    # Helper: determines if a comment line is Doxygen
-    # --------------------------------------------
+    short_name = func_id.split("::")[-1] if "::" in func_id else func_id
+
     def is_doxygen_line(s: str) -> bool:
         stripped = s.lstrip()
-        return stripped.startswith("/**") or stripped.startswith("/*!") or stripped.startswith("///") or stripped.startswith("//!")
+        return stripped.startswith("/**") or stripped.startswith("/*!") \
+            or stripped.startswith("///") or stripped.startswith("//!")
 
-    # --------------------------------------------
-    # Helper: Doom-style banner detection
-    # --------------------------------------------
     doom_banner_re = re.compile(
-        r"(=+|-+|\*+).*(%s).*(=+|-+|\*+)" % re.escape(func_name)
+        r"(=+|-+|\*+).*(%s).*(=+|-+|\*+)" % re.escape(func_id)
     )
 
-    # --------------------------------------------
-    # Start scanning upward
-    # --------------------------------------------
     i = idx - 1
-
     while i >= 0:
         line = lines[i].rstrip()
 
-        # Stop when we hit code or an empty line separating sections
         if line.strip() == "":
             i -= 1
             continue
 
-        # STOP if we hit a Doxygen comment → do not remove
         if is_doxygen_line(line):
-            break
+            if not allow_skip_doxygen:
+                break
+            i -= 1
+            continue
 
-        # --------------------------------------------
-        # 1) Inline Doom3 banner on a single line
-        # --------------------------------------------
+        # 1) Doom-Banner mit qualifiziertem Namen
         if doom_banner_re.search(line):
             del lines[i]
             idx -= 1
             i -= 1
             continue
 
-        # --------------------------------------------
-        # 2) Single-line non-Doxygen comment containing the func name
-        # --------------------------------------------
+        # 2) Single-line Kommentar mit Func-ID ODER nacktem Namen
         if (line.strip().startswith("//") or line.strip().startswith("/*")) \
-                and func_name in line \
-                and not is_doxygen_line(line):
+            and not is_doxygen_line(line) \
+            and (func_id in line or short_name in line):
 
             del lines[i]
             idx -= 1
             i -= 1
             continue
 
-        # --------------------------------------------
-        # 3) Multi-line C block comment /* ... */
-        # --------------------------------------------
-        if "*/" in line and not is_doxygen_line(line):
-            # walk upward to find "/*"
+        # 3) Multi-line /* ... */-Block → komplett einsammeln und checken,
+        #    ob entweder func_id oder short_name drin vorkommt
+        if line.strip().startswith("*/") or line.strip().startswith("*"):
             end = i
             start = i
-
             while start >= 0 and "/*" not in lines[start]:
                 start -= 1
-
-            if start < 0:
-                break  # malformed block
-
-            # check content for heuristics
-            block = "\n".join(lines[start:end+1])
-
-            remove_block = False
-
-            # a) function name inside?
-            if func_name in block:
-                remove_block = True
-
-            # b) or ASCII banner patterns?
-            if not remove_block:
-                if re.search(r"(=|-|\*){5,}", block):
-                    remove_block = True
-
-            # If flagged → delete block
-            if remove_block:
-                del lines[start:end+1]
-                removed_count = (end - start + 1)
-                idx -= removed_count
-                i = start - 1
-                continue
-
-            # otherwise keep the block
+            if start >= 0:
+                block = "\n".join(lines[start:end+1])
+                if (func_id in block) or (short_name in block) \
+                   or re.search(r"(=|-|\*){5,}", block):
+                    del lines[start:end+1]
+                    removed_count = (end - start + 1)
+                    idx -= removed_count
+                    i = start - 1
+                    continue
             break
 
-        # --------------------------------------------
-        # If this line is not a comment at all → stop
-        # --------------------------------------------
-        if not line.strip().startswith(("//", "/*", "*" )):
+        if not line.strip().startswith(("//", "/*", "*")):
             break
 
         i -= 1
 
-    # --------------------------------------------
-    # Fallback: simply remove the non-Doxygen comment block directly above the function
-    # --------------------------------------------
-    j = idx - 1
-    if j >= 0:
-        start = j
-        # scan upward until we hit a non-comment line
-        while start >= 0:
-            s = lines[start].lstrip()
-            if not s:
-                # empty line separates from rest
-                break
-            # only "normal" comments (not Doxygen)
-            if (s.startswith("//") or s.startswith("/*") or s.startswith("*")) and not is_doxygen_line(s):
-                start -= 1
-                continue
-            break
-
-        start += 1  # one line back, because we fell into the first non-comment line
-        if start <= j:
-            # delete everything between start and idx (exclusive)
-            del lines[start:idx]
-            removed = idx - start
-            idx -= removed
-
     return idx
+
+def remove_doxygen_block_above(lines: List[str], decl_idx: int) -> int:
+    """
+    Entfernt einen Doxygen-Kommentar direkt oberhalb von decl_idx (0-based).
+    Unterstützt:
+      - ///, //! - Ketten
+      - /** ... */, /*! ... */ - Blöcke
+    Gibt den neuen Index der Deklarationszeile zurück.
+    """
+    i = decl_idx - 1
+    if i < 0:
+        return decl_idx
+
+    # wie has_existing_doxygen: leere Zeilen überspringen
+    while i >= 0 and lines[i].strip() == "":
+        i -= 1
+    if i < 0:
+        return decl_idx
+
+    s = lines[i].lstrip()
+
+    # 1) line-basierte Doxygen-Kommentare (///, //!)
+    if s.startswith("///") or s.startswith("//!"):
+        end = i
+        start = i
+        # nach oben sammeln, solange ebenfalls Doxygen-Line-Kommentare
+        while start - 1 >= 0:
+            prev = lines[start - 1].lstrip()
+            if prev.startswith("///") or prev.startswith("//!"):
+                start -= 1
+            else:
+                break
+        del lines[start : end + 1]
+        removed = end - start + 1
+        return decl_idx - removed
+
+    # 2) Block-Doxygen – wir stehen evtl. auf '*/' oder einer '*'-Zeile
+    if "*/" in s or s.startswith("*"):
+        end = i
+        j = i
+        while j >= 0 and "/*" not in lines[j]:
+            j -= 1
+        if j >= 0:
+            start_line = lines[j].lstrip()
+            if start_line.startswith("/**") or start_line.startswith("/*!"):
+                start = j
+                del lines[start : end + 1]
+                removed = end - start + 1
+                return decl_idx - removed
+
+    # 3) Block-Doxygen – wir stehen direkt auf '/**' oder '/*!'
+    if s.startswith("/**") or s.startswith("/*!"):
+        start = i
+        j = i
+        while j < len(lines) and "*/" not in lines[j]:
+            j += 1
+        end = j if j < len(lines) else i
+        del lines[start : end + 1]
+        removed = end - start + 1
+        return decl_idx - removed
+
+    return decl_idx
 
 
 def _camel_to_words(name: str) -> str:
@@ -846,9 +906,9 @@ def compute_normalized_body_hash(impl: str) -> str:
     return h.hexdigest()
 
 
-def make_func_key(func: FuncInfo) -> str:
+def make_func_key(func: FuncInfo, func_id: str) -> str:
     # As stable and unique as possible
-    return f"{func.file}:{func.name}:{func.definition}{func.argsstring}"
+    return f"{func.file}:{func_id}:{func.definition}{func.argsstring}"
 
 
 class FunctionCacheEntry(BaseModel):
@@ -924,7 +984,8 @@ def generate_doxygen_comments(
             continue
 
         body_hash = compute_normalized_body_hash(impl)
-        func_key = make_func_key(func)
+        func_id = get_func_identifier(func)
+        func_key = make_func_key(func, func_id)
         entry = cache.functions.get(func_key)
 
         # --- Read file to check Doxygen status ---
@@ -959,7 +1020,7 @@ def generate_doxygen_comments(
         if not bodypath.is_absolute():
             bodypath = (repo_root / bodypath).resolve()
 
-        ai_candidates.append((func, impl, fpath, bodypath))
+        ai_candidates.append((func, func_id, impl, fpath, bodypath))
 
 
 
@@ -967,8 +1028,8 @@ def generate_doxygen_comments(
     # 2. Generate AI comments (slow)
     # ----------------------------------
     progressbar = tqdm(ai_candidates, desc="AI generating comments")
-    for func, impl, fpath, bodypath in progressbar:
-        progressbar.set_postfix(func=func.name)
+    for func, func_id, impl, fpath, bodypath in progressbar:
+        progressbar.set_postfix(func=func_id)
 
         trivial = is_trivial_getter(func, impl) or is_trivial_setter(func, impl)
 
@@ -986,10 +1047,10 @@ def generate_doxygen_comments(
             continue
         block = render_ai_block(model, trivial)
         
-        insert_map.setdefault(fpath, []).append((func.line, block))
+        insert_map.setdefault(fpath, []).append((func.line, block, func_id))
         num_comments += 1
 
-         # Cache aktualisieren (noch vor dem Schreiben, aber ok – Überschreiben ist idempotent)
+        # Update Cache (although it gets not saved to disc yet)
         comment_hash = compute_normalized_body_hash(block)
         cache.functions[func_key] = FunctionCacheEntry(
             body_hash=body_hash,
@@ -1001,8 +1062,8 @@ def generate_doxygen_comments(
         if not bodypath.exists():
             continue
 
-        if fpath != bodypath:
-            impl_cleanup_map.setdefault(bodypath, []).append((func.bodystart, func.name))
+        #if fpath != bodypath:
+        impl_cleanup_map.setdefault(bodypath, []).append((func.bodystart, func_id))
 
         #if num_comments > 5:
         #    break
@@ -1016,13 +1077,15 @@ def generate_doxygen_comments(
         items.sort(key=lambda x: x[0], reverse=True)
 
         changed = False
-        for line_1b, block in items:
+        for line_1b, block, func_id in items:
             idx = line_1b - 1  # Doxygen line of the function (0-based)
             if idx < 0 or idx >= len(lines):
                 continue
 
-            #if has_existing_doxygen(lines, idx):
-            #    continue
+            # 0) Remove all existing Doxygen comments directly above the declaration
+            #    (if you had multiple AI runs, they will be cleaned up one after another)
+            while has_existing_doxygen(lines, idx):
+                idx = remove_doxygen_block_above(lines, idx)
 
             # 1) Remove inline comments on the declaration line
             lines[idx] = strip_inline_non_doxygen_comment(lines[idx])
@@ -1060,13 +1123,18 @@ def generate_doxygen_comments(
         items.sort(key=lambda x: x[0], reverse=True)
 
         changed = False
-        for line_1b, func_name in items:
-            idx = line_1b - 1
-            if idx < 0 or idx >= len(lines):
+        for line_1b, func_id in items:
+            # bodystart → meistens erste Codezeile IM Body
+            body_idx = line_1b - 1
+            if body_idx < 0 or body_idx >= len(lines):
                 continue
 
-            new_idx = cleanup_comments_above(lines, idx, func_name)
-            if new_idx != idx:
+            # 1) Zur Deklarationszeile hochlaufen
+            decl_idx = find_declaration_line_for_body(lines, body_idx, func_id)
+
+            # 2) Von dort aus Banner / alte Kommentare oberhalb entfernen
+            new_idx = cleanup_comments_above(lines, decl_idx, func_id, allow_skip_doxygen=True)
+            if new_idx != decl_idx:
                 changed = True
 
         if changed and not dry_run:
