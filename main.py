@@ -9,9 +9,11 @@ Process:
 2. Extract function signature + implementation
 3. Pydantic-AI Agent generates final Doxygen comment
 4. Comment is inserted in header/CPP (idempotent, no duplicates)
+5. Old comment in CPP is deleted
 """
 
 import argparse
+import json
 import subprocess
 import shutil
 import os
@@ -23,6 +25,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+import xxhash
 
 from pydantic_ai import Agent
 from pydantic import BaseModel, Field
@@ -667,14 +670,72 @@ def _camel_to_words(name: str) -> str:
     return s.lower()
 
 
-def generate_doxygen_comments(funcs: List[FuncInfo], repo_root: Path, llm: str, dry_run: bool, maximpl: int) -> int:
+
+# -----------------------------------------------------------------------------
+# Cache / DB
+# -----------------------------------------------------------------------------
+
+def compute_normalized_body_hash(impl: str) -> str:
+    code = impl
+    # Remove comments
+    code = re.sub(r"//.*?$|/\*.*?\*/", "", code, flags=re.S | re.M)
+    # Normalize whitespace
+    code = re.sub(r"\s+", " ", code).strip()
+
+    h = xxhash.xxh3_128()
+    h.update(code)
+    return h.hexdigest()
+
+
+def make_func_key(func: FuncInfo) -> str:
+    # As stable and unique as possible
+    return f"{func.file}:{func.name}:{func.definition}{func.argsstring}"
+
+
+class FunctionCacheEntry(BaseModel):
+    body_hash: str
+    has_doxygen: bool
+    generated_by_ai: bool = False
+    comment_hash: Optional[str] = None
+
+class CacheFile(BaseModel):
+    version: int = 1
+    functions: Dict[str, FunctionCacheEntry] = {}
+
+def load_cache(path: Path) -> CacheFile:
+    if not path.exists():
+        return CacheFile()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return CacheFile(**data)
+
+def save_cache(path: Path, cache: CacheFile) -> None:
+    path.write_text(cache.model_dump_json(indent=2), encoding="utf-8")
+
+
+# -----------------------------------------------------------------------------
+# Core Logic
+# -----------------------------------------------------------------------------
+def generate_doxygen_comments(
+    funcs: List[FuncInfo], 
+    repo_root: Path, 
+    llm: str, 
+    dry_run: bool, 
+    maximpl: int,
+    cache_path: Optional[Path] = None,
+) -> int:
+    
     insert_map: Dict[Path, List[Tuple[int, str]]] = {}
     impl_cleanup_map: Dict[Path, List[Tuple[int, str]]] = {}
 
-    num_comments = 0
+    cache = load_cache(cache_path) if cache_path else CacheFile()
 
-    # 1. Create stubs (always using AI)
-    for func in tqdm(funcs, desc="Generating comments"):
+    num_comments = 0
+    ai_candidates = []
+
+    # ------------------------------------------------------
+    # 1. Scan functions if they need Doxygen comments (fast)
+    # ------------------------------------------------------
+    for func in tqdm(funcs, desc="Scanning functions"):
         fpath = func.file
         if not fpath.is_absolute():
             fpath = (repo_root / fpath).resolve()
@@ -686,14 +747,60 @@ def generate_doxygen_comments(funcs: List[FuncInfo], repo_root: Path, llm: str, 
             continue
 
         # HACK: only use files whose path contains 'Angles'
-        if 'Plane' != fpath.stem:
+        if 'Plane' != fpath.stem and 'Str' != fpath.stem and 'Vector' != fpath.stem and 'BTree' != fpath.stem:
             continue
 
-        if func.name != "HeightFit":
-            continue
+        #if func.name != "HeightFit":
+        #    continue
 
         impl = extract_implementation(func, repo_root, max_chars=maximpl)
+        if not impl.strip():
+            continue
 
+        body_hash = compute_normalized_body_hash(impl)
+        func_key = make_func_key(func)
+        entry = cache.functions.get(func_key)
+
+        # --- Read file to check Doxygen status ---
+        lines = read_file(fpath)
+        idx = max(0, min(func.line - 1, len(lines) - 1))
+        has_doxy = has_existing_doxygen(lines, idx)
+
+        # --- Skip Criteria ---
+        # 1) Body not changed and Doxygen already present -> skip completely
+        if entry and entry.body_hash == body_hash and entry.has_doxygen:
+            # optional: you could distinguish generated vs. manual comments here
+            continue
+
+        # 2) Body not changed, but Doxygen already present (manually) -> skip
+        if has_doxy and entry and entry.body_hash == body_hash:
+            continue
+
+        # 3) Doxygen exists, but no cache entry -> just update cache, no AI
+        if has_doxy and not entry:
+            cache.functions[func_key] = FunctionCacheEntry(
+                body_hash=body_hash,
+                has_doxygen=True,
+                generated_by_ai=False,
+                comment_hash=None,
+            )
+            continue
+
+        # At this point:
+        # - either no Doxygen,
+        # - or body changed -> AI can proceed
+        bodypath = func.bodyfile or func.file
+        if not bodypath.is_absolute():
+            bodypath = (repo_root / bodypath).resolve()
+
+        ai_candidates.append((func, impl, fpath, bodypath))
+
+
+
+    # ----------------------------------
+    # 2. Generate AI comments (slow)
+    # ----------------------------------
+    for func, impl, fpath, bodypath in tqdm(ai_candidates, desc="AI generating comments"):
         trivial = is_trivial_getter(func, impl) or is_trivial_setter(func, impl)
         
         model = ai_generate_comment(func, impl, llm, trivial)
@@ -704,9 +811,14 @@ def generate_doxygen_comments(funcs: List[FuncInfo], repo_root: Path, llm: str, 
         insert_map.setdefault(fpath, []).append((func.line, block))
         num_comments += 1
 
-        bodypath = func.bodyfile or func.file
-        if not bodypath.is_absolute():
-            bodypath = (repo_root / bodypath).resolve()
+         # Cache aktualisieren (noch vor dem Schreiben, aber ok – Überschreiben ist idempotent)
+        comment_hash = compute_normalized_body_hash(block)
+        cache.functions[func_key] = FunctionCacheEntry(
+            body_hash=body_hash,
+            has_doxygen=True,
+            generated_by_ai=True,
+            comment_hash=comment_hash,
+        )
 
         if not bodypath.exists():
             continue
@@ -717,7 +829,9 @@ def generate_doxygen_comments(funcs: List[FuncInfo], repo_root: Path, llm: str, 
         #if num_comments > 5:
         #    break
 
-    # 2. Insert comments
+    # ----------------------------------
+    # 3. Insert comments
+    # ----------------------------------
     total = 0
     for path, items in tqdm(insert_map.items(), desc="Inserting comments"):
         lines = read_file(path)
@@ -729,8 +843,8 @@ def generate_doxygen_comments(funcs: List[FuncInfo], repo_root: Path, llm: str, 
             if idx < 0 or idx >= len(lines):
                 continue
 
-            if has_existing_doxygen(lines, idx):
-                continue
+            #if has_existing_doxygen(lines, idx):
+            #    continue
 
             # 1) Remove inline comments on the declaration line
             lines[idx] = strip_inline_non_doxygen_comment(lines[idx])
@@ -756,7 +870,9 @@ def generate_doxygen_comments(funcs: List[FuncInfo], repo_root: Path, llm: str, 
         if changed and not dry_run:
             write_file(path, lines)
 
-    # 3. Clean up legacy autogenerated comments in implementation (.cpp) files
+    # ------------------------------------------------------------------------
+    # 4. Clean up legacy autogenerated comments in implementation (.cpp) files
+    # ------------------------------------------------------------------------
     for path, items in tqdm(impl_cleanup_map.items(), desc="Cleaning impl comments"):
         if not path.exists():
             continue
@@ -777,6 +893,9 @@ def generate_doxygen_comments(funcs: List[FuncInfo], repo_root: Path, llm: str, 
 
         if changed and not dry_run:
             write_file(path, lines)
+
+    if cache_path:
+        save_cache(cache_path, cache)
 
     return total
 
@@ -859,10 +978,12 @@ def main():
     ap.add_argument("--max-impl", type=int, default=6000)
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--cache-file", default="doxy_ai_cache.json")
     args = ap.parse_args()
 
     xml_dir = Path(args.xml_dir)
     repo_root = Path(args.repo_root)
+    cache_path = repo_root / args.cache_file
 
     print("Create Doxygen XML …")
     run_doxygen("Doxyfile-xmlgen.cfg", doxygen_exe="doxygen.exe")
@@ -874,6 +995,7 @@ def main():
         llm=args.llm,
         dry_run=False, #not args.apply,
         maximpl=args.max_impl,
+        cache_path=cache_path
     )
 
     print(f"Comments inserted: {total}")
