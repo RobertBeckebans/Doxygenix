@@ -26,13 +26,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import xxhash
+from termcolor import colored
 
 from pydantic_ai import Agent
 from pydantic import BaseModel, Field
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.ollama import OllamaProvider
+from pydantic_ai import Agent, RunContext, UsageLimits, ModelMessage, ModelMessagesTypeAdapter
+from pydantic_core import to_jsonable_python
 
+STATE_DIR = Path("chats")
+STATE_DIR.mkdir(exist_ok=True)
 
 HEADER_EXTS = {".h", ".hpp", ".hh", ".hxx"}
 SOURCE_EXTS = {".c", ".cc", ".cpp", ".cxx"}
@@ -610,58 +615,65 @@ def render_ai_block(model: CommentModel, trivial: bool) -> str:
     lines.append("\t*/")
     return "\n".join(lines) + "\n"
 
+def save_history(chat_id: str, messages: list[ModelMessage], title: str):
+
+    p = STATE_DIR / f"{chat_id}.json"
+    try:
+        as_python_objects = [to_jsonable_python(msg) for msg in messages]
+        data = {"chat_id": chat_id, "title": title, "messages": as_python_objects}
+        p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except IOError as e:
+        print(colored(f"Fehler beim Speichern der History für chat_id={chat_id}: {e}", "red"))
+
 
 def ai_generate_comment(func: FuncInfo, impl: str, llm: str, trivial: bool, original_comment: str | None = None) -> CommentModel:
     signature = (func.definition + func.argsstring).strip()
 
-    agent = Agent(
-        ollama_model,
-        output_type=CommentModel,
-            system_prompt=(
-            "You are an experienced senior C++ software engineer. "
-            "Your job is to fill the fields of CommentModel for a single C++ function.\n"
-            "\n"
-            "INPUT YOU RECEIVE:\n"
-            "- mode: 'full' or 'trivial'\n"
-            "- C++ function signature\n"
-            "- Declared return type\n"
-            "- List of parameters (name + type)\n"
-            "- An excerpt of the implementation/body code\n"
-            "\n"
-            "YOUR OUTPUT MUST FOLLOW THESE RULES STRICTLY:\n"
-            "1) You ONLY fill the JSON fields of CommentModel: 'brief', 'details', 'params', "
-            "'returns', 'throws'.\n"
-            "2) NEVER include any C++ or Doxygen comment delimiters in any field:\n"
-            "   - Do NOT use '/*', '*/', '/**', '/*!', '///', '//' anywhere.\n"
-            "3) NEVER include Doxygen tags in any field:\n"
-            "   - Do NOT write '@brief', '\\brief', '@param', '\\param', '@return', '\\return', etc.\n"
-            "   - Just write natural language descriptions.\n"
-            "4) 'brief' is a single concise sentence describing what the function does.\n"
-            "5) 'details' (optional) may contain multiple sentences/paragraphs of plain text, "
-            "but no comment markers and no Doxygen tags.\n"
-            "6) 'params' is a map from parameter name to a short description. "
-            "Descriptions must NOT start with '\\param' or '@param', only text.\n"
-            "7) 'returns' (if non-void) should be a plain description of the return value "
-            "without any Doxygen tags.\n"
-            "8) If information is unknown or ambiguous (e.g. units, ownership), "
-            "you MUST explicitly write 'TODO: clarify ...' instead of guessing.\n"
-            "9) Never wrap anything in code fences or Markdown. Output is pure data for CommentModel.\n"
-            "10) Never fill returns for a constructor or destructor.\n"
-            "11) Only fill throws if throw is called or it contains an assertation.\n"
-            "12) If mode == 'trivial':\n"
-            "   - Fill ONLY 'brief' with a single clear sentence.\n"
-            "   - All other fields must remain empty (defaults).\n"
-            "13) If mode == 'full':\n"
-            "   - Fill brief and – if sensible – details, params, returns, throws, pre, post, threadsafety.\n"
-            "   - No generic phrases, no repetition of the signature in words.\n"
-            "14) If you have get an original_comment than consider it as a viable source for your new comment.\n"
-            "\n"
-            "IMPORTANT: The final Doxygen comment block will be rendered by another component. "
-            "You ONLY provide raw text content for the fields, NOT full comment blocks.\n"
-        ),
+    system_prompt=(
+        "You are an experienced senior C++ software engineer. "
+        "Your job is to fill the fields of CommentModel for a single C++ function.\n"
+        "You're dealing with a derivate of the Doom 3 BFG code base by id Software called RBDOOM-3-BFG.\n"
+        "\n"
+        "INPUT YOU RECEIVE:\n"
+        "- mode: 'full' or 'trivial'\n"
+        "- C++ function signature\n"
+        "- Declared return type\n"
+        "- List of parameters (name + type)\n"
+        "- An excerpt of the implementation/body code\n"
+        "\n"
+        "YOUR OUTPUT MUST FOLLOW THESE RULES STRICTLY:\n"
+        "1) You ONLY fill the JSON fields of CommentModel: 'brief', 'details', 'params', "
+        "'returns', 'throws'.\n"
+        "2) NEVER include any C++ or Doxygen comment delimiters in any field:\n"
+        "   - Do NOT use '/*', '*/', '/**', '/*!', '///', '//' anywhere.\n"
+        "3) NEVER include Doxygen tags in any field:\n"
+        "   - Do NOT write '@brief', '\\brief', '@param', '\\param', '@return', '\\return', etc.\n"
+        "   - Just write natural language descriptions.\n"
+        "4) 'brief' is a single concise sentence describing what the function does.\n"
+        "5) 'details' (optional) may contain multiple sentences/paragraphs of plain text, "
+        "but no comment markers and no Doxygen tags.\n"
+        "6) 'params' is a map from parameter name to a short description. "
+        "Descriptions must NOT start with '\\param' or '@param', only text.\n"
+        "7) 'returns' (if non-void) should be a plain description of the return value "
+        "without any Doxygen tags.\n"
+        "8) If information is unknown or ambiguous (e.g. units, ownership), "
+        "you MUST explicitly write 'TODO: clarify ...' instead of guessing.\n"
+        "9) Never wrap anything in code fences or Markdown. Output is pure data for CommentModel.\n"
+        "10) Never fill returns for a constructor or destructor.\n"
+        "11) Only fill throws if throw is called or it contains an assertation.\n"
+        "12) If mode == 'trivial':\n"
+        "   - Fill ONLY 'brief' with a single clear sentence.\n"
+        "   - All other fields must remain empty (defaults).\n"
+        "13) If mode == 'full':\n"
+        "   - Fill brief and – if sensible – details, params, returns, throws, pre, post, threadsafety.\n"
+        "   - No generic phrases, no repetition of the signature in words.\n"
+        "14) If you have get an original_comment than consider it as a viable source for your new comment.\n"
+        "\n"
+        "IMPORTANT: The final Doxygen comment block will be rendered by another component. "
+        "You ONLY provide raw text content for the fields, NOT full comment blocks.\n"
     )
 
-    inp = {
+    user_prompt = {
         "mode": "trivial" if trivial else "full",
         "signature": signature,
         "returns": func.returns or "",
@@ -670,9 +682,23 @@ def ai_generate_comment(func: FuncInfo, impl: str, llm: str, trivial: bool, orig
         "original_comment": original_comment or "<none>"
     }
 
+    agent = Agent(
+        ollama_model,
+        output_type=CommentModel,
+        system_prompt=system_prompt
+    )
+
     try:
-        run = agent.run_sync(user_prompt=str(inp))
-        return run.output
+        r = agent.run_sync(user_prompt=str(user_prompt))
+
+        # func_id = get_func_identifier(func)
+        # chat_name = func_id.replace("::", ".")
+        # save_history(chat_name, r.all_messages(), f"ai_generate_comment for {func_id}")
+
+        with open(f"chats/prompt.md", "w", encoding="utf-8") as f:
+            f.write(f"# System prompt\n {system_prompt}\n\n # User prompt\n {str(user_prompt)} \n\n")
+
+        return r.output
     except Exception as e:
         print(f"AI comment generation error: {e}")
         return CommentModel()
@@ -710,39 +736,82 @@ def strip_inline_non_doxygen_comment(line: str) -> str:
     return s
 
 
+
 def find_declaration_line_for_body(
     lines: list[str],
     start_idx: int,
-    func_id: str,
-    max_search_up: int = 40,
+    func_id: str,           # z.B. "idParallelJobManagerLocal::Init"
+    max_search_up: int = 80,
 ) -> int:
-    short_name = func_id.split("::")[-1] if "::" in func_id else func_id
-    i = start_idx
+    """
+    Findet die Implementierungszeile für eine Funktion anhand ihres vollqualifizierten Namens.
+    Beispiel: func_id = "idParallelJobManagerLocal::Init"
+    """
+    if not lines or start_idx < 0 or start_idx >= len(lines):
+        return -1
+
+    # Entferne Parameterliste, falls mitgegeben (manchmal ist func_id = "idClass::Func(int)")
+    base_func_id = func_id.split("(")[0].strip()
+
+    # 1. Lokale Suche nach oben (fast immer ausreichend)
     limit = max(start_idx - max_search_up, -1)
+    for i in range(start_idx, limit, -1):
+        line = lines[i]
 
-    while i > limit:
-        line = lines[i].rstrip("\n")
-        stripped = line.strip()
+        # Muss den exakten Namen enthalten und eine öffnende Klammer
+        if base_func_id in line and "(" in line:
+            stripped = line.strip()
 
-        if not stripped:
-            i -= 1
-            continue
+            # Ignoriere Kommentare
+            if stripped.startswith(("//", "/*", "*")):
+                continue
 
-        if stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*"):
-            i -= 1
-            continue
+            # Ignoriere Forward-Deklarationen
+            if stripped.endswith(";"):
+                continue
 
-        # Search for qualified name
-        if func_id in stripped and "(" in stripped:
-            return i
+            # Wenn { in dieser oder den nächsten 2 Zeilen → das ist die Implementierung
+            if "{" in line or (i+1 < len(lines) and "{" in lines[i+1]) or (i+2 < len(lines) and "{" in lines[i+2]):
+                return i
 
-        # Fallback: unqualified name + '('
-        if short_name in stripped and "(" in stripped:
-            return i
+            # Oder: wenn es nicht mit ; endet → auch gut
+            if not stripped.endswith(";"):
+                return i
 
-        i -= 1
+    # 2. Fallback: ganze Datei nach EXAKTEM vollqualifiziertem Namen + Implementierung durchsuchen
+    pattern = re.compile(rf"{re.escape(base_func_id)}\s*\([^)]*\)\s*{{")
+    
+    for idx, line in enumerate(lines):
+        if base_func_id in line and "(" in line:
+            stripped = line.strip()
+            if stripped.startswith(("//", "/*", "*")) or stripped.endswith(";"):
+                continue
 
-    return start_idx
+            # Exakter Treffer: Name + ( + Parameter + ) + direkt {
+            #if pattern.search(line):
+            return idx
+
+            # Oder: { steht in der nächsten Zeile (häufig wegen const/noexcept/override)
+            if idx + 1 < len(lines) and "{" in lines[idx + 1]:
+                next_line = lines[idx + 1].strip()
+                if not next_line.startswith(("//", "/*", "*")):
+                    return idx
+
+            # Oder: { steht zwei Zeilen später (z.B. bei = default; oder attribute)
+            if idx +  idx + 2 < len(lines) and "{" in lines[idx + 2]:
+                return idx
+
+    # 3. Letzter Notfall: einfach die erste (und einzige!) Zeile mit dem vollqualifizierten Namen finden,
+    #     die KEINE Forward-Deklaration ist
+    for idx, line in enumerate(lines):
+        if base_func_id in line and "(" in line:
+            stripped = line.strip()
+            if not stripped.startswith(("//", "/*", "*")) and not stripped.endswith(";"):
+                return idx
+
+    # Wenn alles scheitert: gib den Body-Start zurück (besser als falsch)
+    return -1
+
 
 def cleanup_comments_above(lines: list[str], idx: int, func_id: str, allow_skip_doxygen: bool = False) -> int:
     """
@@ -849,27 +918,27 @@ def cleanup_comments_above(lines: list[str], idx: int, func_id: str, allow_skip_
     # --------------------------------------------
     # Fallback: simply remove the non-Doxygen comment block directly above the function
     # --------------------------------------------
-    j = idx - 1
-    if j >= 0:
-        start = j
-        # scan upward until we hit a non-comment line
-        while start >= 0:
-            s = lines[start].lstrip()
-            if not s:
-                # empty line separates from rest
-                break
-            # only "normal" comments (not Doxygen)
-            if (s.startswith("//") or s.startswith("/*") or s.startswith("*")) and not is_doxygen_line(s):
-                start -= 1
-                continue
-            break
+    # j = idx - 1
+    # if j >= 0:
+    #     start = j
+    #     # scan upward until we hit a non-comment line
+    #     while start >= 0:
+    #         s = lines[start].lstrip()
+    #         if not s:
+    #             # empty line separates from rest
+    #             break
+    #         # only "normal" comments (not Doxygen)
+    #         if (s.startswith("//") or s.startswith("/*") or s.startswith("*")) and not is_doxygen_line(s):
+    #             start -= 1
+    #             continue
+    #         break
 
-        start += 1  # one line back, because we fell into the first non-comment line
-        if start <= j:
-            # delete everything between start and idx (exclusive)
-            del lines[start:idx]
-            removed = idx - start
-            idx -= removed
+    #     start += 1  # one line back, because we fell into the first non-comment line
+    #     if start <= j:
+    #         # delete everything between start and idx (exclusive)
+    #         del lines[start:idx]
+    #         removed = idx - start
+    #         idx -= removed
 
     return idx
 
@@ -1030,7 +1099,7 @@ def generate_doxygen_comments(
             and "BTree" != fpath.stem
             and "ParallelJobList" != fpath.stem
             and "Timer" != fpath.stem
-            and "Parser" != fpath.stem
+            #and "Parser" != fpath.stem
             and "Dict" != fpath.stem
         ):
             continue
@@ -1038,12 +1107,18 @@ def generate_doxygen_comments(
         #if func.name != "HeightFit":
         #    continue
 
+        func_id = get_func_identifier(func)
+
         impl = extract_implementation(func, repo_root, max_chars=maximpl)
         if not impl.strip():
             continue
 
+        if impl.endswith(";"):
+            print(colored(f" Could not fetch body for {func_id}\n", 'red', 'on_black', ['bold', 'blink']))
+            #impl = extract_implementation(func, repo_root, max_chars=maximpl)
+            continue
+
         body_hash = compute_normalized_body_hash(impl)
-        func_id = get_func_identifier(func)
         func_key = make_func_key(func, func_id)
         entry = cache.functions.get(func_key)
 
@@ -1075,8 +1150,8 @@ def generate_doxygen_comments(
         # At this point:
         # - either no Doxygen,
         # - or body changed -> AI can proceed
-        bodypath = func.bodyfile or func.file
-        if not bodypath.is_absolute():
+        bodypath = func.bodyfile
+        if bodypath and not bodypath.is_absolute():
             bodypath = (repo_root / bodypath).resolve()
 
         ai_candidates.append((func, func_id, func_key, impl, fpath, bodypath, body_hash))
@@ -1118,8 +1193,12 @@ def generate_doxygen_comments(
             comment_hash=comment_hash,
         )
 
-        if not bodypath.exists():
+        if not bodypath or not bodypath.exists():
             continue
+
+        if not func.bodystart:
+             print("bodystart missing")
+             continue
 
         #if fpath != bodypath:
         impl_cleanup_map.setdefault(bodypath, []).append((func.bodystart, func_id))
@@ -1190,6 +1269,9 @@ def generate_doxygen_comments(
 
             # 1) Zur Deklarationszeile hochlaufen
             decl_idx = find_declaration_line_for_body(lines, body_idx, func_id)
+
+            if decl_idx == -1:
+                continue
 
             # 2) Von dort aus Banner / alte Kommentare oberhalb entfernen
             new_idx = cleanup_comments_above(lines, decl_idx, func_id, allow_skip_doxygen=True)
