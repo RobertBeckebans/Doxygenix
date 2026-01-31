@@ -127,13 +127,13 @@ class FuncInfo:
 
 def get_func_identifier(func: FuncInfo) -> str:
     """
-    Liefert einen stabilen Identifier für die Funktion, z.B.
+    Provides a stable identifier for the function, e.g.,
         "idParallelJobList::AddJob"
-    aus der Doxygen-Definition + argsstring.
+    from the Doxygen definition + argsstring.
 
-    Fallback ist der nackte Funktionsname ("AddJob").
+    Fallback is the plain function name ("AddJob").
 
-    Beispiele:
+    Examples:
 
     definition = "void idParallelJobList::AddJob"
     → ident = "idParallelJobList::AddJob"
@@ -148,17 +148,17 @@ def get_func_identifier(func: FuncInfo) -> str:
     if not sig:
         return func.name
 
-    # alles vor der ersten Klammer nehmen
+    # Take everything before the first parenthesis
     head = sig.split("(", 1)[0]
     head = head.strip()
     if not head:
         return func.name
 
-    # letztes Token ist meistens "Class::Func" oder "Func"
+    # Last token is usually "Class::Func" or "Func"
     parts = head.split()
     ident = parts[-1]
 
-    # falls irgendwas schiefgeht, wenigstens der nackte Name
+    # If something goes wrong, at least return the plain name
     return ident or func.name
 
 # -----------------------------------------------------------------------------
@@ -170,7 +170,7 @@ def parse_doxygen_xml(xml_dir: Path, prefer_decl: bool = True) -> List[FuncInfo]
     for xf in xml_dir.glob("*.xml"):
         try:
             root = ET.parse(xf).getroot()
-        except: 
+        except:
             continue
 
         for md in root.findall(".//memberdef[@kind='function']"):
@@ -384,10 +384,10 @@ def extract_comment_block_above(lines: list[str], idx: int) -> str:
 
 def extract_comments_for_declaration(lines: list[str], idx: int) -> str:
     """
-    Kombiniert:
-    - Kommentarblock direkt oberhalb der Funktionszeile
-    - Inline-Kommentar in der Funktionszeile selbst
-    - Doxygen-/Kommentarzeilen direkt unterhalb
+    Combines:
+    - Comment block directly above the function line
+    - Inline comment in the function line itself
+    - Doxygen/comment lines directly below
     """
     above = extract_comment_block_above(lines, idx)
     inline = extract_inline_comment(lines[idx])
@@ -940,7 +940,7 @@ def cleanup_comments_above(lines: list[str], idx: int, func_id: str, allow_skip_
     #         removed = idx - start
     #         idx -= removed
 
-    return idx
+    # return idx
 
 def remove_doxygen_block_above(lines: List[str], decl_idx: int) -> int:
     """
@@ -1099,7 +1099,7 @@ def generate_doxygen_comments(
             and "BTree" != fpath.stem
             and "ParallelJobList" != fpath.stem
             and "Timer" != fpath.stem
-            #and "Parser" != fpath.stem
+            and "Parser" != fpath.stem
             and "Dict" != fpath.stem
         ):
             continue
