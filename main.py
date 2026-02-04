@@ -14,27 +14,31 @@ Process:
 
 import argparse
 import json
-import subprocess
-import shutil
 import os
-from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
-from tqdm import tqdm
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
-import xxhash
-from termcolor import colored
 
-from pydantic_ai import Agent
+import xxhash
 from pydantic import BaseModel, Field
+from pydantic_ai import (
+    Agent,
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    RunContext,
+    UsageLimits,
+)
+from pydantic_ai.mcp import MCPServerStdio
 from pydantic_ai.models.openai import OpenAIChatModel
-from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.ollama import OllamaProvider
-from pydantic_ai import Agent, RunContext, UsageLimits, ModelMessage, ModelMessagesTypeAdapter
 from pydantic_core import to_jsonable_python
+from termcolor import colored
+from tqdm import tqdm
 
 STATE_DIR = Path("chats")
 STATE_DIR.mkdir(exist_ok=True)
@@ -42,14 +46,18 @@ STATE_DIR.mkdir(exist_ok=True)
 HEADER_EXTS = {".h", ".hpp", ".hh", ".hxx"}
 SOURCE_EXTS = {".c", ".cc", ".cpp", ".cxx"}
 
+
 def is_header(p: Path) -> bool:
     return p.suffix.lower() in HEADER_EXTS
+
 
 def is_source(p: Path) -> bool:
     return p.suffix.lower() in SOURCE_EXTS
 
+
 def read_file(path: Path) -> List[str]:
     return path.read_text(encoding="utf-8", errors="ignore").splitlines()
+
 
 def write_file(path: Path, lines: List[str]):
     text = "\n".join(lines)
@@ -57,8 +65,10 @@ def write_file(path: Path, lines: List[str]):
         text += "\n"
     path.write_text(text, encoding="utf-8")
 
+
 def extract_text(node: ET.Element) -> str:
     return "".join(node.itertext()).strip()
+
 
 def has_existing_doxygen(lines: List[str], decl_idx: int) -> bool:
     """
@@ -83,7 +93,7 @@ def has_existing_doxygen(lines: List[str], decl_idx: int) -> bool:
     # 1) /// chain?
     if s.startswith("///"):
         return True
-    
+
     # 2) //! Doxygen one-liner
     if s.startswith("//!"):
         return True
@@ -107,7 +117,6 @@ def has_existing_doxygen(lines: List[str], decl_idx: int) -> bool:
     return False
 
 
-
 # -----------------------------------------------------------------------------
 # Data Model
 # -----------------------------------------------------------------------------
@@ -124,6 +133,7 @@ class FuncInfo:
     params: List[Tuple[str, Optional[str]]]
     returns: Optional[str]
     brief: str
+
 
 def get_func_identifier(func: FuncInfo) -> str:
     """
@@ -161,6 +171,7 @@ def get_func_identifier(func: FuncInfo) -> str:
     # If something goes wrong, at least return the plain name
     return ident or func.name
 
+
 # -----------------------------------------------------------------------------
 # XML Parser
 # -----------------------------------------------------------------------------
@@ -174,7 +185,6 @@ def parse_doxygen_xml(xml_dir: Path, prefer_decl: bool = True) -> List[FuncInfo]
             continue
 
         for md in root.findall(".//memberdef[@kind='function']"):
-
             name = md.findtext("name") or ""
             definition = md.findtext("definition") or ""
             argsstring = md.findtext("argsstring") or ""
@@ -259,6 +269,7 @@ def extract_implementation(func: FuncInfo, repo_root: Path, max_chars=6000) -> s
 
     return excerpt
 
+
 def extract_inline_comment(line: str) -> str:
     """
     Extracts a comment that appears on the same line behind code.
@@ -282,6 +293,7 @@ def extract_inline_comment(line: str) -> str:
 
     return ""
 
+
 def extract_trailing_comment_lines(lines: list[str], idx: int) -> str:
     """
     Collects pure comment lines directly underneath the declaration line idx.
@@ -304,7 +316,12 @@ def extract_trailing_comment_lines(lines: list[str], idx: int) -> str:
             continue
 
         # pure comment lines (Doxygen or normal)
-        if stripped.startswith("///") or stripped.startswith("//!") or stripped.startswith("///<") or stripped.startswith("//!<"):
+        if (
+            stripped.startswith("///")
+            or stripped.startswith("//!")
+            or stripped.startswith("///<")
+            or stripped.startswith("//!<")
+        ):
             collected.append(line)
             started = True
             i += 1
@@ -371,7 +388,11 @@ def extract_comment_block_above(lines: list[str], idx: int) -> str:
 
         # Line comments (//)
         stripped = line.lstrip()
-        if stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("/**"):
+        if (
+            stripped.startswith("//")
+            or stripped.startswith("/*")
+            or stripped.startswith("/**")
+        ):
             collected.append(line)
             i -= 1
             continue
@@ -381,6 +402,7 @@ def extract_comment_block_above(lines: list[str], idx: int) -> str:
 
     collected.reverse()
     return "\n".join(collected)
+
 
 def extract_comments_for_declaration(lines: list[str], idx: int) -> str:
     """
@@ -402,6 +424,7 @@ def _strip_comments(code: str) -> str:
     code = re.sub(r"//.*", "", code)
     code = re.sub(r"/\*.*?\*/", "", code, flags=re.S)
     return code
+
 
 def _looks_like_simple_return_body(func: FuncInfo, impl: str) -> bool:
     """
@@ -490,6 +513,7 @@ def _looks_like_simple_return_body(func: FuncInfo, impl: str) -> bool:
 
     return saw_return
 
+
 def is_trivial_getter_from_signature(func: FuncInfo) -> bool:
     if func.returns is None:
         return False
@@ -514,6 +538,7 @@ def is_trivial_getter_from_signature(func: FuncInfo) -> bool:
         return True
 
     return False
+
 
 def is_trivial_getter(func: FuncInfo, impl: str) -> bool:
     if _looks_like_simple_return_body(func, impl):
@@ -561,7 +586,6 @@ def is_trivial_setter(func: FuncInfo, impl: str) -> bool:
     if rhs != pname:
         return False
 
-
     # LHS should be a simple member expression
     if any(ch in lhs for ch in "()+-*/%&|^!?<>,: "):
         return False
@@ -574,14 +598,19 @@ def is_trivial_setter(func: FuncInfo, impl: str) -> bool:
 # -----------------------------------------------------------------------------
 ollama_model = OpenAIChatModel(
     model_name="gpt-oss:20b",
-    #model_name="qwen3-coder",
-    provider=OllamaProvider(base_url='http://localhost:11434/v1'),
+    # model_name="qwen3-coder",
+    provider=OllamaProvider(base_url="http://localhost:11434/v1"),
 )
 
 # llama_cpp_model = OpenAIChatModel(
 #     model_name="gpt-oss:20b", # does not matter
 #     provider=OpenAIProvider(base_url='http://localhost:8080/v1'),
 # )
+
+# Build an MCP stdio server wrapper that will communicate with the subprocess
+#mcp_cpp_server = MCPServerStdio(command="mcp-cpp-server.exe", args=["--log-file", "logs/mcp_server.log"])
+mcp_cpp_server = None
+
 
 class CommentModel(BaseModel):
     brief: str = "MISSING"
@@ -594,7 +623,7 @@ class CommentModel(BaseModel):
 def render_ai_block(model: CommentModel, trivial: bool) -> str:
     if trivial:
         return f"\t//! {model.brief}"
-    
+
     lines = ["\t/*!"]
     lines.append(f"\t\t\\brief {model.brief}")
 
@@ -615,21 +644,82 @@ def render_ai_block(model: CommentModel, trivial: bool) -> str:
     lines.append("\t*/")
     return "\n".join(lines) + "\n"
 
-def save_history(chat_id: str, messages: list[ModelMessage], title: str):
 
+def save_history(chat_id: str, messages: list[ModelMessage], title: str):
     p = STATE_DIR / f"{chat_id}.json"
     try:
         as_python_objects = [to_jsonable_python(msg) for msg in messages]
         data = {"chat_id": chat_id, "title": title, "messages": as_python_objects}
         p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     except IOError as e:
-        print(colored(f"Fehler beim Speichern der History für chat_id={chat_id}: {e}", "red"))
+        print(
+            colored(
+                f"Fehler beim Speichern der History für chat_id={chat_id}: {e}", "red"
+            )
+        )
 
 
-def ai_generate_comment(func: FuncInfo, impl: str, llm: str, trivial: bool, original_comment: str | None = None) -> CommentModel:
+def mcp_collect_context(
+    func: FuncInfo,
+    func_id: str,
+    decl_file: Path,
+    repo_root: Path,
+    mcp_toolset,
+    max_examples: int = 3,
+    timeout_s: int = 20,
+) -> str:
+    if not mcp_toolset or MCPServerStdio is None:
+        return ""
+
+    try:
+        loc_file = decl_file
+        if not loc_file.is_absolute():
+            loc_file = (repo_root / loc_file).resolve()
+
+        location_hint = f"{loc_file}:{func.line}:1"
+
+        system_prompt = (
+            "You are a C++ documentation assistant. "
+            "Use the MCP C++ tools to gather symbol context for the given function. "
+            "Always call get_project_details first, then search_symbols, then analyze_symbol_context. "
+            "Return a compact, plain-text summary of: purpose, key behavior, parameters/returns, "
+            "usage examples, and relationships (calls/inheritance) when available."
+        )
+
+        user_payload = {
+            "symbol": func_id or func.name,
+            "fallback_symbol": func.name,
+            "location_hint": location_hint,
+            "max_examples": max_examples,
+            "timeout_s": timeout_s,
+        }
+
+        mcp_agent = Agent(
+            ollama_model,
+            toolsets=[mcp_toolset],
+            output_type=str,
+            system_prompt=system_prompt,
+        )
+
+        res = mcp_agent.run_sync(user_prompt=str(user_payload))
+        out = getattr(res, "output", None)
+        return out if isinstance(out, str) else ""
+    except Exception as e:
+        print(f"MCP context collection error for {func_id}: {e}")
+        return ""
+
+
+def ai_generate_comment(
+    func: FuncInfo,
+    impl: str,
+    llm: str,
+    trivial: bool,
+    original_comment: str | None = None,
+    mcp_context: str | None = None,
+) -> CommentModel:
     signature = (func.definition + func.argsstring).strip()
 
-    system_prompt=(
+    system_prompt = (
         "You are an experienced senior C++ software engineer. "
         "Your job is to fill the fields of CommentModel for a single C++ function.\n"
         "You're dealing with a derivate of the Doom 3 BFG code base by id Software called RBDOOM-3-BFG.\n"
@@ -640,6 +730,7 @@ def ai_generate_comment(func: FuncInfo, impl: str, llm: str, trivial: bool, orig
         "- Declared return type\n"
         "- List of parameters (name + type)\n"
         "- An excerpt of the implementation/body code\n"
+        "- Optional MCP tool context summary\n"
         "\n"
         "YOUR OUTPUT MUST FOLLOW THESE RULES STRICTLY:\n"
         "1) You ONLY fill the JSON fields of CommentModel: 'brief', 'details', 'params', "
@@ -668,6 +759,8 @@ def ai_generate_comment(func: FuncInfo, impl: str, llm: str, trivial: bool, orig
         "   - Fill brief and – if sensible – details, params, returns, throws, pre, post, threadsafety.\n"
         "   - No generic phrases, no repetition of the signature in words.\n"
         "14) If you have get an original_comment than consider it as a viable source for your new comment.\n"
+        "15) If mcp_context is provided, use it to improve accuracy. If it conflicts with the implementation, "
+        "prefer the implementation and write 'TODO: clarify ...' for ambiguous details.\n"
         "\n"
         "IMPORTANT: The final Doxygen comment block will be rendered by another component. "
         "You ONLY provide raw text content for the fields, NOT full comment blocks.\n"
@@ -679,24 +772,23 @@ def ai_generate_comment(func: FuncInfo, impl: str, llm: str, trivial: bool, orig
         "returns": func.returns or "",
         "params": [{"name": n, "type": t or ""} for n, t in func.params],
         "impl": impl,
-        "original_comment": original_comment or "<none>"
+        "original_comment": original_comment or "<none>",
+        "mcp_context": mcp_context or "<none>",
     }
 
-    agent = Agent(
-        ollama_model,
-        output_type=CommentModel,
-        system_prompt=system_prompt
-    )
+    agent = Agent(ollama_model, output_type=CommentModel, system_prompt=system_prompt)
 
     try:
+        with open("chats/prompt.md", "w", encoding="utf-8") as f:
+            f.write(
+                f"# System prompt\n {system_prompt}\n\n # User prompt\n {str(user_prompt)} \n\n"
+            )
+
         r = agent.run_sync(user_prompt=str(user_prompt))
 
-        # func_id = get_func_identifier(func)
-        # chat_name = func_id.replace("::", ".")
-        # save_history(chat_name, r.all_messages(), f"ai_generate_comment for {func_id}")
-
-        with open(f"chats/prompt.md", "w", encoding="utf-8") as f:
-            f.write(f"# System prompt\n {system_prompt}\n\n # User prompt\n {str(user_prompt)} \n\n")
+        func_id = get_func_identifier(func)
+        chat_name = func_id.replace("::", ".")
+        save_history(chat_name, r.all_messages(), f"ai_generate_comment for {func_id}")
 
         return r.output
     except Exception as e:
@@ -736,11 +828,10 @@ def strip_inline_non_doxygen_comment(line: str) -> str:
     return s
 
 
-
 def find_declaration_line_for_body(
     lines: list[str],
     start_idx: int,
-    func_id: str,           # z.B. "idParallelJobManagerLocal::Init"
+    func_id: str,  # z.B. "idParallelJobManagerLocal::Init"
     max_search_up: int = 80,
 ) -> int:
     """
@@ -771,7 +862,11 @@ def find_declaration_line_for_body(
                 continue
 
             # Wenn { in dieser oder den nächsten 2 Zeilen → das ist die Implementierung
-            if "{" in line or (i+1 < len(lines) and "{" in lines[i+1]) or (i+2 < len(lines) and "{" in lines[i+2]):
+            if (
+                "{" in line
+                or (i + 1 < len(lines) and "{" in lines[i + 1])
+                or (i + 2 < len(lines) and "{" in lines[i + 2])
+            ):
                 return i
 
             # Oder: wenn es nicht mit ; endet → auch gut
@@ -780,7 +875,7 @@ def find_declaration_line_for_body(
 
     # 2. Fallback: ganze Datei nach EXAKTEM vollqualifiziertem Namen + Implementierung durchsuchen
     pattern = re.compile(rf"{re.escape(base_func_id)}\s*\([^)]*\)\s*{{")
-    
+
     for idx, line in enumerate(lines):
         if base_func_id in line and "(" in line:
             stripped = line.strip()
@@ -788,7 +883,7 @@ def find_declaration_line_for_body(
                 continue
 
             # Exakter Treffer: Name + ( + Parameter + ) + direkt {
-            #if pattern.search(line):
+            # if pattern.search(line):
             return idx
 
             # Oder: { steht in der nächsten Zeile (häufig wegen const/noexcept/override)
@@ -798,7 +893,7 @@ def find_declaration_line_for_body(
                     return idx
 
             # Oder: { steht zwei Zeilen später (z.B. bei = default; oder attribute)
-            if idx +  idx + 2 < len(lines) and "{" in lines[idx + 2]:
+            if idx + idx + 2 < len(lines) and "{" in lines[idx + 2]:
                 return idx
 
     # 3. Letzter Notfall: einfach die erste (und einzige!) Zeile mit dem vollqualifizierten Namen finden,
@@ -806,14 +901,18 @@ def find_declaration_line_for_body(
     for idx, line in enumerate(lines):
         if base_func_id in line and "(" in line:
             stripped = line.strip()
-            if not stripped.startswith(("//", "/*", "*")) and not stripped.endswith(";"):
+            if not stripped.startswith(("//", "/*", "*")) and not stripped.endswith(
+                ";"
+            ):
                 return idx
 
     # Wenn alles scheitert: gib den Body-Start zurück (besser als falsch)
     return -1
 
 
-def cleanup_comments_above(lines: list[str], idx: int, func_id: str, allow_skip_doxygen: bool = False) -> int:
+def cleanup_comments_above(
+    lines: list[str], idx: int, func_id: str, allow_skip_doxygen: bool = False
+) -> int:
     """
     Removes legacy non-Doxygen comment blocks *above* a function declaration/definition.
 
@@ -836,20 +935,22 @@ def cleanup_comments_above(lines: list[str], idx: int, func_id: str, allow_skip_
 
     short_name = func_id.split("::")[-1] if "::" in func_id else func_id
 
-	# --------------------------------------------
+    # --------------------------------------------
     # Helper: determines if a comment line is Doxygen
     # --------------------------------------------
     def is_doxygen_line(s: str) -> bool:
         stripped = s.lstrip()
-        return stripped.startswith("/**") or stripped.startswith("/*!") \
-            or stripped.startswith("///") or stripped.startswith("//!")
+        return (
+            stripped.startswith("/**")
+            or stripped.startswith("/*!")
+            or stripped.startswith("///")
+            or stripped.startswith("//!")
+        )
 
-	# --------------------------------------------
+    # --------------------------------------------
     # Helper: Doom-style banner detection
     # --------------------------------------------
-    doom_banner_re = re.compile(
-        r"(=+|-+|\*+).*(%s).*(=+|-+|\*+)" % re.escape(func_id)
-    )
+    doom_banner_re = re.compile(r"(=+|-+|\*+).*(%s).*(=+|-+|\*+)" % re.escape(func_id))
 
     # --------------------------------------------
     # Start scanning upward
@@ -880,16 +981,17 @@ def cleanup_comments_above(lines: list[str], idx: int, func_id: str, allow_skip_
         # --------------------------------------------
         # 2) Single-line comment containing the func_id or pure function name
         # --------------------------------------------
-        if (line.strip().startswith("//") or line.strip().startswith("/*")) \
-            and not is_doxygen_line(line) \
-            and (func_id in line or short_name in line):
-
+        if (
+            (line.strip().startswith("//") or line.strip().startswith("/*"))
+            and not is_doxygen_line(line)
+            and (func_id in line or short_name in line)
+        ):
             del lines[i]
             idx -= 1
             i -= 1
             continue
 
-		# --------------------------------------------
+        # --------------------------------------------
         # 3) Multi-line /* ... */ block → fully collect and check if either
         #    func_id or short_name is present
         # --------------------------------------------
@@ -899,15 +1001,18 @@ def cleanup_comments_above(lines: list[str], idx: int, func_id: str, allow_skip_
             while start >= 0 and "/*" not in lines[start]:
                 start -= 1
             if start >= 0:
-                block = "\n".join(lines[start:end+1])
-                if (func_id in block) or (short_name in block) \
-                   or re.search(r"(=|-|\*){5,}", block):
-                    del lines[start:end+1]
-                    removed_count = (end - start + 1)
+                block = "\n".join(lines[start : end + 1])
+                if (
+                    (func_id in block)
+                    or (short_name in block)
+                    or re.search(r"(=|-|\*){5,}", block)
+                ):
+                    del lines[start : end + 1]
+                    removed_count = end - start + 1
                     idx -= removed_count
                     i = start - 1
                     continue
-			# If this line is not a comment at all → stop
+            # If this line is not a comment at all → stop
             break
 
         if not line.strip().startswith(("//", "/*", "*")):
@@ -940,7 +1045,8 @@ def cleanup_comments_above(lines: list[str], idx: int, func_id: str, allow_skip_
     #         removed = idx - start
     #         idx -= removed
 
-    # return idx
+    return idx
+
 
 def remove_doxygen_block_above(lines: List[str], decl_idx: int) -> int:
     """
@@ -1011,10 +1117,10 @@ def _camel_to_words(name: str) -> str:
     return s.lower()
 
 
-
 # -----------------------------------------------------------------------------
 # Cache / DB
 # -----------------------------------------------------------------------------
+
 
 def compute_normalized_body_hash(impl: str) -> str:
     code = impl
@@ -1030,7 +1136,7 @@ def compute_normalized_body_hash(impl: str) -> str:
 
 def make_func_key(func: FuncInfo, func_id: str) -> str:
     # As stable and unique as possible
-    #return f"{func.file}:{func_id}:{func.definition}{func.argsstring}"
+    # return f"{func.file}:{func_id}:{func.definition}{func.argsstring}"
     return f"{func.definition}{func.argsstring}"
 
 
@@ -1040,15 +1146,18 @@ class FunctionCacheEntry(BaseModel):
     generated_by_ai: bool = False
     comment_hash: Optional[str] = None
 
+
 class CacheFile(BaseModel):
     version: int = 1
     functions: Dict[str, FunctionCacheEntry] = {}
+
 
 def load_cache(path: Path) -> CacheFile:
     if not path.exists():
         return CacheFile()
     data = json.loads(path.read_text(encoding="utf-8"))
     return CacheFile(**data)
+
 
 def save_cache(path: Path, cache: CacheFile) -> None:
     path.write_text(cache.model_dump_json(indent=2), encoding="utf-8")
@@ -1058,14 +1167,17 @@ def save_cache(path: Path, cache: CacheFile) -> None:
 # Core Logic
 # -----------------------------------------------------------------------------
 def generate_doxygen_comments(
-    funcs: List[FuncInfo], 
-    repo_root: Path, 
-    llm: str, 
-    dry_run: bool, 
+    funcs: List[FuncInfo],
+    repo_root: Path,
+    llm: str,
+    dry_run: bool,
     maximpl: int,
     cache_path: Optional[Path] = None,
+    mcp_toolset: Optional[object] = None,
+    mcp_enabled: bool = False,
+    mcp_max_examples: int = 3,
+    mcp_timeout: int = 20,
 ) -> int:
-    
     insert_map: Dict[Path, List[Tuple[int, str]]] = {}
     impl_cleanup_map: Dict[Path, List[Tuple[int, str]]] = {}
 
@@ -1104,7 +1216,7 @@ def generate_doxygen_comments(
         ):
             continue
 
-        #if func.name != "HeightFit":
+        # if func.name != "HeightFit":
         #    continue
 
         func_id = get_func_identifier(func)
@@ -1114,8 +1226,15 @@ def generate_doxygen_comments(
             continue
 
         if impl.endswith(";"):
-            print(colored(f" Could not fetch body for {func_id}\n", 'red', 'on_black', ['bold', 'blink']))
-            #impl = extract_implementation(func, repo_root, max_chars=maximpl)
+            print(
+                colored(
+                    f" Could not fetch body for {func_id}\n",
+                    "red",
+                    "on_black",
+                    ["bold", "blink"],
+                )
+            )
+            # impl = extract_implementation(func, repo_root, max_chars=maximpl)
             continue
 
         body_hash = compute_normalized_body_hash(impl)
@@ -1154,9 +1273,9 @@ def generate_doxygen_comments(
         if bodypath and not bodypath.is_absolute():
             bodypath = (repo_root / bodypath).resolve()
 
-        ai_candidates.append((func, func_id, func_key, impl, fpath, bodypath, body_hash))
-
-
+        ai_candidates.append(
+            (func, func_id, func_key, impl, fpath, bodypath, body_hash)
+        )
 
     # ----------------------------------
     # 2. Generate AI comments (slow)
@@ -1173,14 +1292,33 @@ def generate_doxygen_comments(
         if not orig_comment.strip():
             orig_comment = None
 
-        #if orig_comment:
+        # if orig_comment:
         #    print(f"func {func.name} - original comment: {orig_comment}\n")
-        
-        model = ai_generate_comment(func, impl, llm, trivial, orig_comment)
+
+        mcp_context = None
+        if mcp_cpp_server:
+            mcp_context = mcp_collect_context(
+                func,
+                func_id,
+                fpath,
+                repo_root,
+                mcp_cpp_server,
+                max_examples=mcp_max_examples,
+                timeout_s=mcp_timeout,
+            )
+
+        model = ai_generate_comment(
+            func,
+            impl,
+            llm,
+            trivial,
+            orig_comment,
+            mcp_context=mcp_context,
+        )
         if model.brief == "MISSING":
             continue
         block = render_ai_block(model, trivial)
-        
+
         insert_map.setdefault(fpath, []).append((func.line, block, func_id))
         num_comments += 1
 
@@ -1197,13 +1335,13 @@ def generate_doxygen_comments(
             continue
 
         if not func.bodystart:
-             print("bodystart missing")
-             continue
+            print("bodystart missing")
+            continue
 
-        #if fpath != bodypath:
+        # if fpath != bodypath:
         impl_cleanup_map.setdefault(bodypath, []).append((func.bodystart, func_id))
 
-        #if num_comments > 5:
+        # if num_comments > 5:
         #    break
 
     # ----------------------------------
@@ -1274,7 +1412,9 @@ def generate_doxygen_comments(
                 continue
 
             # 2) Von dort aus Banner / alte Kommentare oberhalb entfernen
-            new_idx = cleanup_comments_above(lines, decl_idx, func_id, allow_skip_doxygen=True)
+            new_idx = cleanup_comments_above(
+                lines, decl_idx, func_id, allow_skip_doxygen=True
+            )
             if new_idx != decl_idx:
                 changed = True
 
@@ -1290,9 +1430,9 @@ def generate_doxygen_comments(
 # -----------------------------------------------------------------------------
 # CLI
 # -----------------------------------------------------------------------------
-def run_doxygen(config_file: str,
-                doxygen_exe: str = "doxygen",
-                clean_xml: bool = True) -> None:
+def run_doxygen(
+    config_file: str, doxygen_exe: str = "doxygen", clean_xml: bool = True
+) -> None:
     """
     Runs doxygen with a specified configuration file.
     Ensures that the XML output exists.
@@ -1331,10 +1471,7 @@ def run_doxygen(config_file: str,
 
     try:
         completed = subprocess.run(
-            [doxygen_exe, str(cfg)],
-            capture_output=True,
-            text=True,
-            shell=False
+            [doxygen_exe, str(cfg)], capture_output=True, text=True, shell=False
         )
     except Exception as exc:
         raise RuntimeError(f"Error starting Doxygen: {exc}") from exc
@@ -1356,6 +1493,7 @@ def run_doxygen(config_file: str,
         raise RuntimeError(f"Doxygen did not create XML data under {xml_full_path}")
 
     print("[Doxygen] Successfully generated.\n")
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -1380,9 +1518,9 @@ def main():
         funcs,
         repo_root,
         llm=args.llm,
-        dry_run=False, #not args.apply,
+        dry_run=False,  # not args.apply,
         maximpl=args.max_impl,
-        cache_path=cache_path
+        cache_path=cache_path,
     )
 
     print(f"Comments inserted: {total}")

@@ -19,7 +19,9 @@ from pydantic_ai.toolsets.fastmcp import FastMCPToolset
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.ollama import OllamaProvider
 
-MODEL = "openai:gpt-4o"  # replace with a model available in your setup
+from main import save_history
+
+MODEL = "openai:gpt-5"  # replace with a model available in your setup
 #MODEL = "anthropic:claude-3-5-sonnet-latest"
 COMMAND = "mcp-cpp-server.exe"  # or the full path to the .exe if not on PATH
 
@@ -43,21 +45,14 @@ ollama_model = OpenAIChatModel(
 )
 
 def main() -> None:
-    # try:
-    #     proc = subprocess.Popen([COMMAND], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    # except FileNotFoundError:
-    #     print(f"Unable to start '{COMMAND}'. Ensure the executable is on PATH or update COMMAND.")
-    #     sys.exit(1)
-
-    # # Build an MCP stdio server wrapper that will communicate with the subprocess
+   
+    # Build an MCP stdio server wrapper that will communicate with the subprocess
     server = MCPServerStdio(command=COMMAND, args=["--log-file", "logs/mcp_server.log"])
     #server = FastMCPToolset('http://localhost:8000/mcp')
 
     # Construct an Agent which will use the MCP server as a toolset
     agent = Agent(ollama_model, toolsets=[server])
     #agent = Agent(MODEL)
-
-    #print(f"Started {COMMAND} (pid={proc.pid}). Enter empty line to exit.")
 
     while True:
         try:
@@ -67,18 +62,18 @@ def main() -> None:
         if not msg.strip():
             break
 
-        #try:
-        res = agent.run_sync(user_prompt=msg)
-        out = getattr(res, "output", None)
-        if out is not None:
-            print("AI:", out)
-        else:
-            try:
-                print("AI:", res.all_messages())
-            except Exception:
-                print("AI: (no output)")
-        #except Exception as e:
-        #    print("Agent error:", e)
+        try:
+            res = agent.run_sync(user_prompt=msg)
+            out = getattr(res, "output", None)
+            if out is not None:
+                print("AI:", out)
+            else:
+                try:
+                    print("AI:", res.all_messages())
+                except Exception:
+                    print("AI: (no output)")
+        except Exception as e:
+            print("Agent error:", e)
 
 
 if __name__ == "__main__":

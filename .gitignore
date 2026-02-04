@@ -10,6 +10,7 @@ wheels/
 .venv
 
 # Misc
+.clangd
 .env
 logs/
 uv.lock
