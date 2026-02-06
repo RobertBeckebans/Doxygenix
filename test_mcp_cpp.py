@@ -39,9 +39,11 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 ollama_model = OpenAIChatModel(
-    model_name="gpt-oss:20b",
+    #model_name="gpt-oss:20b",
+    model_name="glm-4.7-flash",
     #model_name="qwen3-coder",
     provider=OllamaProvider(base_url='http://localhost:11434/v1'),
+    #options={"num_ctx": 131072}
 )
 
 def main() -> None:
@@ -67,6 +69,7 @@ def main() -> None:
             out = getattr(res, "output", None)
             if out is not None:
                 print("AI:", out)
+                save_history("mcp_test", res.all_messages(), msg)
             else:
                 try:
                     print("AI:", res.all_messages())

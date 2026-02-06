@@ -598,6 +598,7 @@ def is_trivial_setter(func: FuncInfo, impl: str) -> bool:
 # -----------------------------------------------------------------------------
 ollama_model = OpenAIChatModel(
     model_name="gpt-oss:20b",
+    # model_name="ministral-3",
     # model_name="qwen3-coder",
     provider=OllamaProvider(base_url="http://localhost:11434/v1"),
 )
@@ -608,7 +609,9 @@ ollama_model = OpenAIChatModel(
 # )
 
 # Build an MCP stdio server wrapper that will communicate with the subprocess
-#mcp_cpp_server = MCPServerStdio(command="mcp-cpp-server.exe", args=["--log-file", "logs/mcp_server.log"])
+# mcp_cpp_server = MCPServerStdio(
+#     command="mcp-cpp-server.exe", args=["--log-file", "logs/mcp_server.log"]
+# )
 mcp_cpp_server = None
 
 
@@ -780,15 +783,16 @@ def ai_generate_comment(
 
     try:
         with open("chats/prompt.md", "w", encoding="utf-8") as f:
+            user_prompt_str = json.dumps(user_prompt, indent=2, ensure_ascii=False)
             f.write(
-                f"# System prompt\n {system_prompt}\n\n # User prompt\n {str(user_prompt)} \n\n"
+                f"# System prompt\n {system_prompt}\n\n # User prompt\n {user_prompt_str} \n\n"
             )
 
         r = agent.run_sync(user_prompt=str(user_prompt))
 
-        func_id = get_func_identifier(func)
-        chat_name = func_id.replace("::", ".")
-        save_history(chat_name, r.all_messages(), f"ai_generate_comment for {func_id}")
+        # func_id = get_func_identifier(func)
+        # chat_name = func_id.replace("::", ".")
+        # save_history(chat_name, r.all_messages(), f"ai_generate_comment for {func_id}")
 
         return r.output
     except Exception as e:
