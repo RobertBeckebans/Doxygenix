@@ -597,8 +597,9 @@ def is_trivial_setter(func: FuncInfo, impl: str) -> bool:
 # Pydantic AI Comment Generator
 # -----------------------------------------------------------------------------
 ollama_model = OpenAIChatModel(
-    model_name="gpt-oss:20b",
-    # model_name="ministral-3",
+    model_name="gpt-oss:20b", # good
+    # model_name="ministral-3", # fails many times
+    # model_name="glm-4.7-flash", # good but slow
     # model_name="qwen3-coder",
     provider=OllamaProvider(base_url="http://localhost:11434/v1"),
 )
@@ -782,13 +783,17 @@ def ai_generate_comment(
     agent = Agent(ollama_model, output_type=CommentModel, system_prompt=system_prompt)
 
     try:
+        r = agent.run_sync(user_prompt=str(user_prompt))
+
         with open("chats/prompt.md", "w", encoding="utf-8") as f:
             user_prompt_str = json.dumps(user_prompt, indent=2, ensure_ascii=False)
             f.write(
                 f"# System prompt\n {system_prompt}\n\n # User prompt\n {user_prompt_str} \n\n"
             )
 
-        r = agent.run_sync(user_prompt=str(user_prompt))
+        #with open("chats/prompt.md", "a", encoding="utf-8") as f:
+            block = render_ai_block(r.output, False)
+            f.write(f"\n\n# Model output\n{block}\n")
 
         # func_id = get_func_identifier(func)
         # chat_name = func_id.replace("::", ".")
