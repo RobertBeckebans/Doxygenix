@@ -1563,6 +1563,7 @@ def generate_doxygen_comments(
     mcp_enabled: bool = False,
     mcp_max_examples: int = 3,
     mcp_timeout: int = 20,
+    force_trivial: bool = False,
     scope_dir: Optional[Path] = None,
     callsite_max: int = 3,
     callsite_context_lines: int = 30,
@@ -1719,11 +1720,12 @@ def generate_doxygen_comments(
         idx = max(0, min(func.line - 1, len(lines) - 1))
         has_doxy = has_existing_doxygen(lines, idx)
 
-        current_trivial = (
+        computed_trivial = (
             is_trivial_getter(func, impl)
             or is_trivial_setter(func, impl)
             or is_trivial_forwarder(func, impl)
         )
+        current_trivial = True if force_trivial else computed_trivial
         cached_trivial = entry.is_trivial if entry else None
         trivial_changed = (
             cached_trivial is not None and cached_trivial != current_trivial
@@ -2033,6 +2035,7 @@ def main():
     ap.add_argument("--cache-file", default="doxy_ai_cache.json")
     ap.add_argument("--callsite-max", type=int, default=3)
     ap.add_argument("--callsite-context", type=int, default=30)
+    ap.add_argument("--force-trivial", action="store_true")
     args = ap.parse_args()
 
     xml_dir = Path(args.xml_dir)
@@ -2057,6 +2060,7 @@ def main():
         scope_dir=scope_dir,
         callsite_max=args.callsite_max,
         callsite_context_lines=args.callsite_context,
+        force_trivial=args.force_trivial,
     )
 
     print(f"Comments inserted: {total}")
