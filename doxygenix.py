@@ -180,6 +180,33 @@ def has_existing_doxygen(lines: List[str], decl_idx: int) -> bool:
     return False
 
 
+def find_decl_anchor(lines: List[str], decl_idx: int) -> int:
+    """
+    Moves declaration index upwards to include template<...> lines directly above.
+    """
+    i = decl_idx - 1
+    blank_count = 0
+    while i >= 0 and lines[i].strip() == "":
+        blank_count += 1
+        if blank_count > 1:
+            return decl_idx
+        i -= 1
+    if i < 0:
+        return decl_idx
+
+    if re.match(r"^\s*template\b", lines[i]):
+        return i
+
+    if ">" in lines[i] or "," in lines[i]:
+        j = i
+        while j >= 0 and lines[j].strip() != "":
+            if re.match(r"^\s*template\b", lines[j]):
+                return j
+            j -= 1
+
+    return decl_idx
+
+
 # -----------------------------------------------------------------------------
 # Data Model
 # -----------------------------------------------------------------------------
@@ -234,6 +261,45 @@ def get_func_identifier(func: FuncInfo) -> str:
 
     # If something goes wrong, at least return the plain name
     return ident or func.name
+
+
+def get_func_display_name(func: FuncInfo) -> str:
+    """
+    Concise display name for logs:
+    - keeps "Class::Func"
+    - strips return type, macros, and parameter list
+    - handles templates/whitespace inside qualified names
+    """
+    sig = (func.definition + func.argsstring).strip()
+    if not sig:
+        return func.name
+
+    head = sig.split("(", 1)[0].strip()
+    if not head:
+        return func.name
+
+    if func.name:
+        pattern = (
+            rf"(?P<qual>"
+            rf"(?:::)?[A-Za-z_]\w*(?:\s*<[^>]*>)?"
+            rf"(?:\s*::\s*[A-Za-z_]\w*(?:\s*<[^>]*>)?)*"
+            rf")\s*::\s*{re.escape(func.name)}\s*$"
+        )
+        m = re.search(pattern, head)
+        if m:
+            qual = re.sub(r"\s*::\s*", "::", m.group("qual").strip())
+            return f"{qual}::{func.name}".strip()
+
+    if func.name and func.name in head:
+        last_name_pos = head.rfind(func.name)
+        if last_name_pos != -1:
+            start = head.rfind(" ", 0, last_name_pos)
+            if start == -1:
+                return re.sub(r"\s*::\s*", "::", head.strip())
+            return re.sub(r"\s*::\s*", "::", head[start + 1 :].strip())
+
+    parts = head.split()
+    return parts[-1] if parts else func.name
 
 
 # -----------------------------------------------------------------------------
@@ -931,28 +997,37 @@ class CommentModel(BaseModel):
 
 def render_ai_block(model: CommentModel, trivial: bool) -> str:
     if trivial:
-        return f"\t//! {model.brief}"
+        return f"//! {model.brief}\n"
 
-    lines = ["\t/*!"]
-    lines.append(f"\t\t\\brief {model.brief}")
+    if (
+        model.brief
+        and not model.details
+        and not model.params
+        and not model.returns
+        and not model.throws
+    ):
+        return f"//! {model.brief}\n"
+
+    lines = ["/*!"]
+    lines.append(f"\t\\brief {model.brief}")
 
     if model.details:
         lines.append("")
         for ln in model.details.split("\n"):
-            lines.append(f"\t\t{ln}")
+            lines.append(f"\t{ln}")
         lines.append("")
 
     for pname, pdesc in model.params.items():
-        lines.append(f"\t\t\\param {pname} {pdesc}")
+        lines.append(f"\t\\param {pname} {pdesc}")
 
     if model.returns:
-        lines.append(f"\t\t\\return {model.returns}")
+        lines.append(f"\t\\return {model.returns}")
     if model.throws:
-        lines.append(f"\t\t\\throws {model.throws}")
+        lines.append(f"\t\\throws {model.throws}")
 
     # Hard guarantee: close block exactly once
     if not lines[-1].strip().endswith("*/"):
-        lines.append("\t*/")
+        lines.append("*/")
 
     return "\n".join(lines) + "\n"
 
@@ -1718,7 +1793,8 @@ def generate_doxygen_comments(
         # --- Read file to check Doxygen status ---
         lines = read_file(fpath)
         idx = max(0, min(func.line - 1, len(lines) - 1))
-        has_doxy = has_existing_doxygen(lines, idx)
+        decl_idx = find_decl_anchor(lines, idx)
+        has_doxy = has_existing_doxygen(lines, decl_idx)
 
         computed_trivial = (
             is_trivial_getter(func, impl)
@@ -1775,11 +1851,12 @@ def generate_doxygen_comments(
         body_hash,
         trivial,
     ) in progressbar:
-        progressbar.set_postfix(func=func_id)
+        progressbar.set_postfix(func=get_func_display_name(func))
 
         lines = read_file(fpath)
         idx = max(0, min(func.line - 1, len(lines) - 1))
-        orig_comment = extract_comments_for_declaration(lines, idx)
+        decl_idx = find_decl_anchor(lines, idx)
+        orig_comment = extract_comments_for_declaration(lines, decl_idx)
         if not orig_comment.strip():
             orig_comment = None
 
@@ -1856,23 +1933,26 @@ def generate_doxygen_comments(
 
         changed = False
         for line_1b, block, func_id in items:
-            idx = line_1b - 1  # Doxygen line of the function (0-based)
-            if idx < 0 or idx >= len(lines):
+            func_idx = line_1b - 1  # Doxygen line of the function (0-based)
+            if func_idx < 0 or func_idx >= len(lines):
                 continue
 
-            # 0) Remove all existing Doxygen comments directly above the declaration
+            # 0) Remove inline comments on the declaration line
+            lines[func_idx] = strip_inline_non_doxygen_comment(lines[func_idx])
+
+            # 1) Find the actual declaration anchor (e.g., template<...> line)
+            decl_idx = find_decl_anchor(lines, func_idx)
+
+            # 2) Remove all existing Doxygen comments directly above the declaration
             #    (if you had multiple AI runs, they will be cleaned up one after another)
-            while has_existing_doxygen(lines, idx):
-                idx = remove_doxygen_block_above(lines, idx)
+            while has_existing_doxygen(lines, decl_idx):
+                decl_idx = remove_doxygen_block_above(lines, decl_idx)
 
-            # 1) Remove inline comments on the declaration line
-            lines[idx] = strip_inline_non_doxygen_comment(lines[idx])
+            # 3) Clean up non-Doxygen comments directly above
+            decl_idx = cleanup_comments_above(lines, decl_idx, func_id)
 
-            # 2) Clean up non-Doxygen comments directly above
-            idx = cleanup_comments_above(lines, idx, func_id)
-
-            # 3) Insert comment directly above the function line
-            comment_start = idx  # this is where the block will be inserted
+            # 4) Insert comment directly above the declaration anchor
+            comment_start = decl_idx  # this is where the block will be inserted
 
             # 4) If there's no empty line directly above, insert an empty line
             if comment_start > 0 and lines[comment_start - 1].strip() != "":
@@ -1921,7 +2001,10 @@ def generate_doxygen_comments(
             if decl_idx == -1:
                 continue
 
-            # 2) From there, remove banners / old comments above
+            # 2) From there, move to the declaration anchor (e.g., template<...>)
+            decl_idx = find_decl_anchor(lines, decl_idx)
+
+            # 3) Remove banners / old comments above
             new_idx = cleanup_comments_above(
                 lines, decl_idx, func_id, allow_skip_doxygen=True
             )
@@ -2026,7 +2109,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--xml-dir", default="doxygen-xml/xml")
     ap.add_argument("--project-root", default=".")
-    ap.add_argument("--scope-dir", default="code/idlib/math")
+    ap.add_argument("--scope-dir", default="code/idlib/containers")
     ap.add_argument("--llm", default="ollama/qwen3-coder")
     # ap.add_argument("--llm", default="ollama/gemma4")
     ap.add_argument("--max-impl", type=int, default=6000)
