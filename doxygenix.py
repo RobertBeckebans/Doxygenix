@@ -1097,6 +1097,8 @@ def ai_generate_comment(
     impl: str,
     llm: str,
     trivial: bool,
+    thinking: Optional[object] = None,
+    verbose: bool = False,
     original_comment: str | None = None,
     mcp_context: str | None = None,
     call_examples: List[str] | None = None,
@@ -1168,7 +1170,15 @@ def ai_generate_comment(
 
     model = _build_ollama_model_from_llm(llm)
     # model = llama_cpp_model
-    agent = Agent(model, output_type=CommentModel, system_prompt=system_prompt)
+    if thinking is not None:
+        agent = Agent(
+            model,
+            output_type=CommentModel,
+            system_prompt=system_prompt,
+            model_settings={"thinking": thinking},
+        )
+    else:
+        agent = Agent(model, output_type=CommentModel, system_prompt=system_prompt)
 
     try:
         r = agent.run_sync(user_prompt=str(user_prompt))
@@ -1183,9 +1193,12 @@ def ai_generate_comment(
             block = render_ai_block(r.output, False)
             f.write(f"\n\n# Model output\n{block}\n")
 
-        # func_id = get_func_identifier(func)
-        # chat_name = func_id.replace("::", ".")
-        # save_history(chat_name, r.all_messages(), f"ai_generate_comment for {func_id}")
+        if verbose:
+            func_id = get_func_identifier(func)
+            chat_name = func_id.replace("::", ".")
+            save_history(
+                chat_name, r.all_messages(), f"ai_generate_comment for {func_id}"
+            )
 
         def _normalize_optional_text(
             value: Optional[str], allow_null: bool = False
@@ -1633,6 +1646,8 @@ def generate_doxygen_comments(
     llm: str,
     dry_run: bool,
     maximpl: int,
+    thinking: Optional[object] = None,
+    verbose: bool = False,
     cache_path: Optional[Path] = None,
     mcp_toolset: Optional[object] = None,
     mcp_enabled: bool = False,
@@ -1654,6 +1669,8 @@ def generate_doxygen_comments(
 
     num_comments = 0
     ai_candidates = []
+    thinking_label = "auto" if thinking is None else repr(thinking)
+    print(f"[AI] thinking mode: {thinking_label}")
 
     # ---------------------------------------------------------------------------
     # 1. Build one canonical documentation target per function signature:
@@ -1889,7 +1906,9 @@ def generate_doxygen_comments(
             impl,
             llm,
             trivial,
-            orig_comment,
+            thinking=thinking,
+            verbose=verbose,
+            original_comment=orig_comment,
             mcp_context=mcp_context,
             call_examples=call_examples,
         )
@@ -2118,6 +2137,12 @@ def main():
     ap.add_argument("--cache-file", default="doxy_ai_cache.json")
     ap.add_argument("--callsite-max", type=int, default=3)
     ap.add_argument("--callsite-context", type=int, default=30)
+    ap.add_argument(
+        "--thinking",
+        default="auto",
+        choices=["auto", "true", "false", "low", "medium", "high"],
+    )
+    ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--force-trivial", action="store_true")
     args = ap.parse_args()
 
@@ -2126,6 +2151,14 @@ def main():
     scope_dir = Path(args.scope_dir) if args.scope_dir else None
     cache_base = project_root
     cache_path = cache_base / args.cache_file
+
+    thinking_setting: Optional[object] = None
+    if args.thinking and args.thinking != "auto":
+        lowered = args.thinking.lower()
+        if lowered in {"true", "false"}:
+            thinking_setting = lowered == "true"
+        else:
+            thinking_setting = lowered
 
     print("Create Doxygen XML …")
     run_doxygen(
@@ -2137,6 +2170,8 @@ def main():
         funcs,
         project_root,
         llm=args.llm,
+        thinking=thinking_setting,
+        verbose=args.verbose,
         dry_run=False,  # not args.apply,
         maximpl=args.max_impl,
         cache_path=cache_path,
