@@ -23,7 +23,7 @@
 
 
 """
-doxy_xml_inserter_ai.py — Doxygen-XML-supported comment inserter
+doxygenix.py — Doxygen-XML-supported comment inserter
 with *mandatory* Pydantic-AI-Agent for intelligent documentation generation.
 
 Process:
@@ -40,7 +40,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,6 +85,11 @@ def is_under_dir(path: Path, directory: Optional[Path]) -> bool:
         return True
     except ValueError:
         return False
+
+
+def should_skip_project_file(path: Path) -> bool:
+    name = path.name.lower()
+    return name in {"gametypeinfo.h", "gametypeinfo.cpp"}
 
 
 def default_callsite_roots(project_root: Path) -> List[Path]:
@@ -207,6 +211,17 @@ def find_decl_anchor(lines: List[str], decl_idx: int) -> int:
     return decl_idx
 
 
+def find_class_anchor(lines: List[str], class_line_idx: int) -> int:
+    """
+    Finds the insertion anchor for a class/struct declaration, including templates
+    and leading ID_* macros directly above the class keyword.
+    """
+    idx = find_decl_anchor(lines, class_line_idx)
+    while idx > 0 and lines[idx - 1].strip().startswith("ID_"):
+        idx -= 1
+    return idx
+
+
 # -----------------------------------------------------------------------------
 # Data Model
 # -----------------------------------------------------------------------------
@@ -221,9 +236,138 @@ class FuncInfo:
     definition: str
     argsstring: str
     params: List[Tuple[str, Optional[str]]]
+    param_docs: Dict[str, str]
     returns: Optional[str]
+    return_desc: Optional[str]
     brief: str
+    details: Optional[str]
     is_pure_virtual: bool = False
+
+
+@dataclass
+class ClassInfo:
+    file: Path
+    line: int
+    name: str
+    kind: str  # 'class' oder 'struct'
+    brief: str
+    details: Optional[str]
+    # Liste der bereits dokumentierten Member: "ReadBits: Reads bits from the buffer."
+    member_summaries: List[str]
+    # Der rohe Code-Block der Klassendeklaration
+    raw_declaration: Optional[str] = None
+    original_comment: Optional[str] = None
+
+
+class ClassCommentModel(BaseModel):
+    brief: str = Field(
+        description="One concise sentence describing the class's main purpose"
+    )
+    details: Optional[str] = Field(
+        description="Architectural details and intended usage"
+    )
+
+
+def _build_class_context(class_info: ClassInfo) -> str:
+    decl = class_info.raw_declaration or "<missing>"
+    members = class_info.member_summaries or []
+    member_text = "\n".join(f"- {m}" for m in members) if members else "<none>"
+    original = class_info.original_comment or "<none>"
+    return (
+        f"kind: {class_info.kind}\n"
+        f"name: {class_info.name}\n"
+        f"brief: {class_info.brief or '<none>'}\n"
+        f"details: {class_info.details or '<none>'}\n"
+        f"declaration:\n{decl}\n"
+        f"member_summaries:\n{member_text}\n"
+        f"original_comment:\n{original}\n"
+    )
+
+
+def ai_generate_class_comment(
+    class_info: ClassInfo,
+    llm: str,
+    thinking: Optional[object] = None,
+    verbose: bool = False,
+) -> tuple[ClassCommentModel | None, bool]:
+    system_prompt = (
+        "You are a senior C++ architect. "
+        "You are analyzing source code from Roguestrad, a RBDOOM-3-BFG engine fork which is a derivate of Doom 3 BFG by id Software.\n"
+        "I will give you a class/struct declaration and a list of its methods with short descriptions. "
+        "Your task is to write an overarching Doxygen documentation for the class. "
+        "Focus on design intent and intended usage. "
+        "Only mention memory management or ownership if it is explicitly stated in the declaration "
+        "or member descriptions.\n"
+        "OUTPUT RULES:\n"
+        "1) Only fill fields of ClassCommentModel: 'brief' and 'details'.\n"
+        "2) Do NOT include comment markers like /*, */, /**, /*! or //.\n"
+        "3) Do NOT include Doxygen tags like \\brief, \\class, @brief.\n"
+        "4) 'brief' must be a single concise sentence.\n"
+        "5) 'details' may be multiple sentences, plain text only.\n"
+        "6) If member_summaries is empty, keep 'details' empty unless the declaration explicitly states the purpose.\n"
+        "7) If unclear, write 'TODO: clarify ...' instead of guessing.\n"
+        "8) Do NOT use Markdown or code fences.\n"
+        "9) Do NOT mention thread safety.\n"
+        "10) Do NOT infer memory management or ownership without explicit evidence.\n"
+        "11) Do NOT mention engine or product names.\n"
+    )
+
+    user_prompt = _build_class_context(class_info)
+
+    model = _build_ollama_model_from_llm(llm)
+    if thinking is not None:
+        agent = Agent(
+            model,
+            output_type=ClassCommentModel,
+            system_prompt=system_prompt,
+            model_settings={"thinking": thinking},
+        )
+    else:
+        agent = Agent(model, output_type=ClassCommentModel, system_prompt=system_prompt)
+
+    try:
+        result = agent.run_sync(user_prompt=user_prompt)
+
+        if verbose:
+            chat_name = class_info.name
+            save_history(
+                chat_name,
+                result.all_messages(),
+                f"ai_generate_class_comment for {class_info.name}",
+            )
+
+        out = result.output
+        if out.brief:
+            out.brief = cleanup_text(out.brief)
+        if out.details:
+            out.details = cleanup_text(out.details)
+        if not class_info.member_summaries:
+            if out.details and "TODO: clarify" not in out.details:
+                out.details = None
+        return out, True
+    except Exception as e:
+        print(f"AI class comment generation error: {e}")
+        return None, False
+
+
+def render_class_comment_block(
+    class_info: ClassInfo, model: ClassCommentModel
+) -> List[str]:
+    brief = model.brief.strip() if model.brief else "TODO: clarify class purpose."
+    lines = ["/*!"]
+    tag = "\\struct" if class_info.kind == "struct" else "\\class"
+    lines.append(f"\t{tag} {class_info.name}")
+    lines.append(f"\t\\brief {brief}")
+    has_todo = bool(model.details and "TODO" in model.details)
+    has_enough_methods = len(class_info.member_summaries) >= 7
+    if model.details and not has_todo and has_enough_methods:
+        lines.append("")
+        for ln in model.details.split("\n"):
+            if ln.strip():
+                lines.append(f"\t{ln}")
+        lines.append("")
+    lines.append("*/")
+    return lines
 
 
 def get_func_identifier(func: FuncInfo) -> str:
@@ -252,6 +396,10 @@ def get_func_identifier(func: FuncInfo) -> str:
     # Take everything before the first parenthesis
     head = sig.split("(", 1)[0]
     head = head.strip()
+    head = re.sub(r"\s*::\s*", "::", head)
+    head = re.sub(r"\s*<\s*", "<", head)
+    head = re.sub(r"\s*>\s*", ">", head)
+    head = re.sub(r"\s*,\s*", ",", head)
     if not head:
         return func.name
 
@@ -302,19 +450,127 @@ def get_func_display_name(func: FuncInfo) -> str:
     return parts[-1] if parts else func.name
 
 
+def _suppress_body_fetch_warning(func_id: str) -> bool:
+    prefixes = (
+        "gltfItem",
+        "gltfAccessor",
+        "gltfAnimation",
+        "gltfBuffer",
+        "gltfBufferView",
+        "gltfCamera",
+        "gltfData",
+        "gltfExtra_",
+        "gltfMesh",
+        "gltfSampler",
+        "gltfSkin",
+        "idSwap",
+        "type_void",
+        "type_scriptevent",
+        "type_namespace",
+        "type_string",
+        "type_float",
+        "type_vector",
+        "type_entity",
+        "type_field",
+        "type_function",
+        "type_virtualfunction",
+        "type_pointer",
+        "type_object",
+        "type_jumpoffset",
+        "type_argsize",
+        "type_boolean",
+        "As<eventCallback_",
+        "DEFAULT_GRAVITY_VEC3",
+    )
+    suffices = ("::CLASS_PROTOTYPE", "::ABSTRACT_PROTOTYPE")
+
+    return func_id.startswith(prefixes) or func_id.endswith(suffices)
+
+
 # -----------------------------------------------------------------------------
 # XML Parser
 # -----------------------------------------------------------------------------
 def parse_doxygen_xml(
-    xml_dir: Path, repo_root: Path, prefer_decl: bool = True
-) -> List[FuncInfo]:
+    xml_dir: Path,
+    repo_root: Path,
+    prefer_decl: bool = True,
+    collect_classes: bool = False,
+) -> List[FuncInfo] | Tuple[List[FuncInfo], List[ClassInfo]]:
     funcs: List[FuncInfo] = []
+    classes: List[ClassInfo] = []
 
     for xf in xml_dir.glob("*.xml"):
         try:
             root = ET.parse(xf).getroot()
         except:
             continue
+
+        if collect_classes and xf.name.lower().startswith(("class", "struct")):
+            for cd in root.findall(".//compounddef"):
+                kind = (cd.get("kind") or "").strip().lower()
+                if kind not in {"class", "struct"}:
+                    continue
+
+                cname = cd.findtext("compoundname") or ""
+                if not cname:
+                    continue
+
+                cbd = cd.find("briefdescription")
+                cbrief = extract_text(cbd) if cbd is not None else ""
+
+                cdd = cd.find("detaileddescription")
+                cdetails = extract_text(cdd) if cdd is not None else ""
+                if cdetails == cbrief:
+                    cdetails = ""
+
+                member_summaries: List[str] = []
+                for md in cd.findall(".//memberdef[@kind='function']"):
+                    mname = md.findtext("name") or ""
+                    if not mname:
+                        continue
+                    mdef = md.findtext("definition") or ""
+                    margs = md.findtext("argsstring") or ""
+                    sig = (mdef + margs).strip() or mname
+                    mbd = md.find("briefdescription")
+                    mbrief = extract_text(mbd) if mbd is not None else ""
+                    mdd = md.find("detaileddescription")
+                    mdetails = extract_text(mdd) if mdd is not None else ""
+                    if mdetails == mbrief:
+                        mdetails = ""
+                    if mbrief:
+                        summary = f"{sig}: {mbrief}"
+                    else:
+                        summary = f"{sig}: TODO: clarify function purpose."
+                    if mdetails:
+                        summary = f"{summary} Details: {mdetails}"
+                    member_summaries.append(summary)
+
+                loc = cd.find("location")
+                if loc is None:
+                    continue
+                cfile = loc.get("file")
+                cline = loc.get("line")
+                if not cfile or not cline:
+                    continue
+
+                class_file = Path(cfile)
+                try:
+                    class_file = class_file.resolve().relative_to(repo_root.resolve())
+                except ValueError:
+                    continue
+
+                classes.append(
+                    ClassInfo(
+                        file=class_file,
+                        line=int(cline),
+                        name=cname,
+                        kind=kind,
+                        brief=cbrief,
+                        details=cdetails or None,
+                        member_summaries=member_summaries,
+                        raw_declaration=None,
+                    )
+                )
 
         for md in root.findall(".//memberdef[@kind='function']"):
             name = md.findtext("name") or ""
@@ -327,6 +583,11 @@ def parse_doxygen_xml(
             bd = md.find("briefdescription")
             brief = extract_text(bd) if bd is not None else ""
 
+            dd = md.find("detaileddescription")
+            details = extract_text(dd) if dd is not None else ""
+            if details == brief:
+                details = ""
+
             # return type
             tnode = md.find("type")
             returns = extract_text(tnode) if tnode is not None else None
@@ -334,12 +595,29 @@ def parse_doxygen_xml(
                 returns = None
 
             # params
+            param_desc_map: Dict[str, str] = {}
+            for pitem in md.findall(".//parameterlist[@kind='param']/parameteritem"):
+                pname = pitem.findtext("parameternamelist/parametername") or ""
+                pdesc_node = pitem.find("parameterdescription")
+                pdesc = extract_text(pdesc_node) if pdesc_node is not None else ""
+                if pname and pdesc:
+                    param_desc_map[pname] = pdesc
+
             params = []
             for p in md.findall("param"):
                 pname = p.findtext("declname") or ""
                 ptype_node = p.find("type")
                 ptype = extract_text(ptype_node) if ptype_node is not None else None
                 params.append((pname, ptype))
+
+            return_desc = None
+            return_node = md.find(".//simplesect[@kind='return']")
+            if return_node is None:
+                return_node = md.find(".//simplesect[@kind='returns']")
+            if return_node is not None:
+                return_text = extract_text(return_node)
+                if return_text:
+                    return_desc = return_text
 
             # location
             loc = md.find("location")
@@ -384,11 +662,16 @@ def parse_doxygen_xml(
                     definition=definition,
                     argsstring=argsstring,
                     params=params,
+                    param_docs=param_desc_map,
                     returns=returns,
+                    return_desc=return_desc,
                     brief=brief,
+                    details=details,
                     is_pure_virtual=is_pure_virtual,
                 )
             )
+    if collect_classes:
+        return funcs, classes
     return funcs
 
 
@@ -415,6 +698,34 @@ def extract_implementation(func: FuncInfo, repo_root: Path, max_chars=6000) -> s
         excerpt = excerpt[:max_chars] + "\n/* ... truncated ... */"
 
     return excerpt
+
+
+def extract_class_declaration_block(
+    lines: List[str], class_line_idx: int, max_lines: int = 200
+) -> str:
+    """
+    Extracts only the class/struct declaration header (up to the opening brace).
+    Returns an empty string if no declaration header is found within max_lines.
+    """
+    if not lines or class_line_idx < 0 or class_line_idx >= len(lines):
+        return ""
+
+    start_idx = find_class_anchor(lines, class_line_idx)
+    end_limit = min(len(lines), start_idx + max_lines)
+
+    collected: List[str] = []
+
+    for i in range(start_idx, end_limit):
+        line = lines[i]
+        collected.append(line)
+
+        if "{" in line:
+            return "\n".join(collected)
+
+        if line.strip().endswith(";"):
+            return ""
+
+    return ""
 
 
 def find_callsite_examples(
@@ -671,13 +982,12 @@ def extract_comments_for_declaration(lines: list[str], idx: int) -> str:
     Combines:
     - Comment block directly above the function line
     - Inline comment in the function line itself
-    - Doxygen/comment lines directly below
+    Only comments on the same line or above are considered.
     """
     above = extract_comment_block_above(lines, idx)
     inline = extract_inline_comment(lines[idx])
-    trailing = extract_trailing_comment_lines(lines, idx)
 
-    parts = [p for p in (above, inline, trailing) if p and p.strip()]
+    parts = [p for p in (above, inline) if p and p.strip()]
     return "\n".join(parts)
 
 
@@ -686,6 +996,33 @@ def _strip_comments(code: str) -> str:
     code = re.sub(r"//.*", "", code)
     code = re.sub(r"/\*.*?\*/", "", code, flags=re.S)
     return code
+
+
+def is_trivial_destructor(func: FuncInfo, impl: str) -> bool:
+    if not func.name or not func.name.startswith("~"):
+        return False
+    if not impl.strip():
+        return False
+
+    code = _strip_comments(impl)
+    if "= default" in code or "= delete" in code:
+        return True
+    raw_lines = code.splitlines()
+
+    lines = []
+    for ln in raw_lines:
+        s = ln.strip()
+        if not s:
+            continue
+        if s in ("{", "}", ";"):
+            continue
+        if func.name in s and "(" in s and ")" in s:
+            continue
+        if re.match(r"^[A-Z_][A-Z0-9_]*$", s):
+            continue
+        lines.append(s)
+
+    return len(lines) == 0
 
 
 def _looks_like_simple_return_body(func: FuncInfo, impl: str) -> bool:
@@ -778,6 +1115,10 @@ def _looks_like_simple_return_body(func: FuncInfo, impl: str) -> bool:
 
 def is_trivial_getter_from_signature(func: FuncInfo) -> bool:
     if func.returns is None:
+        if func.name == "Clear":
+            return True
+        if func.name == "Zero":
+            return True
         return False
     if any(name for name, _ in func.params) and not func.name == "ToString":
         return False
@@ -790,6 +1131,16 @@ def is_trivial_getter_from_signature(func: FuncInfo) -> bool:
         return False
 
     name = func.name
+    if name == "Num":
+        return True
+    if name == "Size":
+        return True
+    if name == "Allocated":
+        return True
+    if name == "MemoryUsed":
+        return True
+    if name == "ByteSize":
+        return True
     if name.startswith("Get") and len(name) > 3:
         return True
     if name.startswith("Is") and len(name) > 2:
@@ -908,6 +1259,23 @@ def is_trivial_getter(func: FuncInfo, impl: str) -> bool:
     return is_trivial_getter_from_signature(func)
 
 
+def count_non_template_params(func: FuncInfo) -> int:
+    """
+    Returns the number of function parameters, excluding template parameters.
+    """
+    if not func.params:
+        return 0
+
+    count = 0
+    for name, ptype in func.params:
+        name_clean = (name or "").strip()
+        ptype_clean = (ptype or "").strip()
+        if not name_clean and ptype_clean in ("", "void"):
+            continue
+        count += 1
+    return count
+
+
 def is_trivial_setter(func: FuncInfo, impl: str) -> bool:
     """
     Heuristics for trivial setters:
@@ -993,6 +1361,176 @@ class CommentModel(BaseModel):
     params: Dict[str, str] = Field(default_factory=dict)
     returns: Optional[str] = None
     throws: Optional[str] = None
+
+
+class FileSummaryModel(BaseModel):
+    file_purpose: List[str] = Field(
+        description="What this file declares/defines, as bullet points"
+    )
+    core_responsibilities: List[str] = Field(
+        description="Bulleted list of responsibilities"
+    )
+    key_types_and_functions: List[str] = Field(
+        description="Most important classes, structs, enums, or functions with em-dash descriptions"
+    )
+    control_flow: List[str] = Field(
+        description="How data or logic flows through this component"
+    )
+    dependencies: List[str] = Field(
+        description="External files or systems this header depends on"
+    )
+    how_it_fits: List[str] = Field(
+        description="How this component relates to the rest of the engine architecture, as bullet points"
+    )
+
+
+class HeaderSummaryModel(FileSummaryModel):
+    pass
+
+
+def _find_file_doxygen_block(
+    lines: List[str], scan_limit: int = 200
+) -> Optional[Tuple[int, int, Optional[str]]]:
+    limit = min(len(lines), scan_limit)
+    hash_re = re.compile(
+        r"(?:doxygenix|archgen):\s*(?:sha256=([0-9a-f]{64})|xxh128=([0-9a-f]{32}))",
+        re.IGNORECASE,
+    )
+
+    i = 0
+    while i < limit:
+        raw = lines[i]
+        line = raw.lstrip()
+        if line.startswith("///") or line.startswith("//!"):
+            if "\\file" in line or "@file" in line:
+                m = hash_re.search(line)
+                found_hash = (m.group(1) or m.group(2)) if m else None
+                return (i, i, found_hash)
+        if line.startswith("/*!") or line.startswith("/**"):
+            start = i
+            end = i
+            found_file = False
+            found_hash: Optional[str] = None
+            found_end = False
+            while end < limit:
+                if "\\file" in lines[end] or "@file" in lines[end]:
+                    found_file = True
+                m = hash_re.search(lines[end])
+                if m:
+                    found_hash = m.group(1) or m.group(2)
+                if "*/" in lines[end]:
+                    found_end = True
+                    break
+                end += 1
+            if found_file and found_end:
+                return (start, end, found_hash)
+            if not found_end:
+                return None
+            i = end + 1
+            continue
+        i += 1
+    return None
+
+
+def _strip_file_doxygen_block(lines: List[str]) -> List[str]:
+    block = _find_file_doxygen_block(lines)
+    if not block:
+        return list(lines)
+    start, end, _hash = block
+    return lines[:start] + lines[end + 1 :]
+
+
+def _has_file_doxygen(lines: List[str], scan_limit: int = 140) -> bool:
+    return _find_file_doxygen_block(lines, scan_limit) is not None
+
+
+def _find_gpl_header_end(lines: List[str]) -> int:
+    if not lines:
+        return 0
+    if lines[0].lstrip().startswith("/*"):
+        for i in range(len(lines)):
+            if "*/" in lines[i]:
+                j = i + 1
+                while j < len(lines) and lines[j].strip() == "":
+                    j += 1
+                return j
+    return 0
+
+
+def _render_file_doxygen_block(
+    rel_path: Path, summary: FileSummaryModel, file_sha: str
+) -> List[str]:
+    def _section(title: str, items: List[str]) -> List[str]:
+        section_lines = [f"\t\\par {title}"]
+        if items:
+            section_lines.extend(f"\t- {item}" for item in items)
+        else:
+            section_lines.append("\t- TODO: clarify details.")
+        return section_lines
+
+    brief = (
+        summary.file_purpose[0]
+        if summary.file_purpose
+        else "TODO: clarify file purpose."
+    )
+    lines = [
+        "/*!",
+        f"\t\\file {rel_path.as_posix()}",
+        f"\t\\brief {brief}",
+        f"\t\\note doxygenix: xxh128={file_sha}",
+        "",
+    ]
+    lines.extend(_section("File Purpose", summary.file_purpose))
+    lines.append("")
+    lines.extend(_section("Core Responsibilities", summary.core_responsibilities))
+    lines.append("")
+    lines.extend(_section("Key Types and Functions", summary.key_types_and_functions))
+    lines.append("")
+    lines.extend(_section("Control Flow", summary.control_flow))
+    lines.append("")
+    lines.extend(_section("Dependencies", summary.dependencies))
+    lines.append("")
+    lines.extend(_section("How It Fits", summary.how_it_fits))
+    lines.append("*/")
+    return lines
+
+
+def _insert_file_doxygen_comment(
+    src_file: Path,
+    rel_path: Path,
+    summary: FileSummaryModel,
+    file_sha: str,
+) -> bool:
+    lines = read_file(src_file)
+    existing = _find_file_doxygen_block(lines)
+    block_lines = _render_file_doxygen_block(rel_path, summary, file_sha)
+
+    if existing:
+        start, end, existing_hash = existing
+        if existing_hash == file_sha:
+            return False
+        lines[start : end + 1] = block_lines
+        next_idx = start + len(block_lines)
+        if next_idx < len(lines) and lines[next_idx].strip() != "":
+            lines.insert(next_idx, "")
+        write_file(src_file, lines)
+        return True
+
+    insert_at = _find_gpl_header_end(lines)
+    new_lines = lines[:insert_at]
+    while new_lines and new_lines[-1].strip() == "":
+        new_lines.pop()
+    if new_lines and new_lines[-1].strip() != "":
+        new_lines.append("")
+    new_lines.extend(block_lines)
+    while insert_at < len(lines) and lines[insert_at].strip() == "":
+        insert_at += 1
+    if insert_at < len(lines):
+        new_lines.append("")
+    new_lines.extend(lines[insert_at:])
+
+    write_file(src_file, new_lines)
+    return True
 
 
 def render_ai_block(model: CommentModel, trivial: bool) -> str:
@@ -1108,7 +1646,7 @@ def ai_generate_comment(
     system_prompt = (
         "You are an experienced senior C++ software engineer. "
         "Your job is to fill the fields of CommentModel for a single C++ function.\n"
-        "You're dealing with a derivate of the Doom 3 BFG code base by id Software called RBDOOM-3-BFG.\n"
+        "You are analyzing source code from Roguestrad, a RBDOOM-3-BFG engine fork which is a derivate of Doom 3 BFG by id Software.\n"
         "\n"
         "INPUT YOU RECEIVE:\n"
         "- mode: 'full' or 'trivial'\n"
@@ -1195,7 +1733,10 @@ def ai_generate_comment(
 
         if verbose:
             func_id = get_func_identifier(func)
-            chat_name = func_id.replace("::", ".")
+            chat_name = func_id
+            chat_name = re.sub(r"<[^>]*>", "_template_args_", chat_name)
+            chat_name = chat_name.replace("::", ".")
+            chat_name = re.sub(r'[\\/:*?"<>|]', "_", chat_name).strip()
             save_history(
                 chat_name, r.all_messages(), f"ai_generate_comment for {func_id}"
             )
@@ -1243,6 +1784,17 @@ def ai_generate_comment(
                 model_out.params = ordered
             else:
                 model_out.params = {}
+
+        if model_out.brief:
+            model_out.brief = cleanup_text(model_out.brief)
+        if model_out.details:
+            model_out.details = cleanup_text(model_out.details)
+        if model_out.returns:
+            model_out.returns = cleanup_text(model_out.returns)
+        if model_out.throws:
+            model_out.throws = cleanup_text(model_out.throws)
+        if model_out.params:
+            model_out.params = {k: cleanup_text(v) for k, v in model_out.params.items()}
 
         return model_out, True
     except Exception as e:
@@ -1297,6 +1849,24 @@ def find_declaration_line_for_body(
 
     # Remove parameter list if provided (sometimes func_id = "idClass::Func(int)")
     base_func_id = func_id.split("(")[0].strip()
+    base_func_id = re.sub(r"\s*::\s*", "::", base_func_id)
+    base_func_id = re.sub(r"\s*<\s*", "<", base_func_id)
+    base_func_id = re.sub(r"\s*>\s*", ">", base_func_id)
+    base_func_id = re.sub(r"\s*,\s*", ",", base_func_id)
+
+    def _build_qualified_name_pattern(name: str) -> re.Pattern:
+        tokens = re.split(r"(::|<|>|,)", name)
+        parts = []
+        for token in tokens:
+            if not token:
+                continue
+            if token in ("::", "<", ">", ","):
+                parts.append(rf"\s*{re.escape(token)}\s*")
+            else:
+                parts.append(re.escape(token))
+        return re.compile("".join(parts))
+
+    base_func_pattern = _build_qualified_name_pattern(base_func_id)
 
     # 1. Local upward search (almost always sufficient)
     limit = max(start_idx - max_search_up, -1)
@@ -1304,7 +1874,11 @@ def find_declaration_line_for_body(
         line = lines[i]
 
         # Must contain the exact name and an opening parenthesis
-        if base_func_id in line and "(" in line:
+        if base_func_pattern.search(line) and (
+            "(" in line
+            or (i + 1 < len(lines) and "(" in lines[i + 1])
+            or (i + 2 < len(lines) and "(" in lines[i + 2])
+        ):
             stripped = line.strip()
 
             # Ignore comments
@@ -1328,17 +1902,21 @@ def find_declaration_line_for_body(
                 return i
 
     # 2. Fallback: scan entire file for EXACT fully qualified name + implementation
-    pattern = re.compile(rf"{re.escape(base_func_id)}\s*\([^)]*\)\s*{{")
+    pattern = re.compile(rf"{base_func_pattern.pattern}\s*\([^)]*\)\s*{{")
 
     for idx, line in enumerate(lines):
-        if base_func_id in line and "(" in line:
+        if base_func_pattern.search(line) and (
+            "(" in line
+            or (idx + 1 < len(lines) and "(" in lines[idx + 1])
+            or (idx + 2 < len(lines) and "(" in lines[idx + 2])
+        ):
             stripped = line.strip()
             if stripped.startswith(("//", "/*", "*")) or stripped.endswith(";"):
                 continue
 
             # Exact match: name + ( + params + ) + directly {
-            # if pattern.search(line):
-            return idx
+            if pattern.search(line):
+                return idx
 
             # Or: { is on the next line (often due to const/noexcept/override)
             if idx + 1 < len(lines) and "{" in lines[idx + 1]:
@@ -1347,13 +1925,17 @@ def find_declaration_line_for_body(
                     return idx
 
             # Or: { is two lines later (e.g. with = default; or attributes)
-            if idx + idx + 2 < len(lines) and "{" in lines[idx + 2]:
+            if idx + 2 < len(lines) and "{" in lines[idx + 2]:
                 return idx
 
     # 3. Last resort: find the first (and only!) line with the fully qualified name
     #     that is NOT a forward declaration
     for idx, line in enumerate(lines):
-        if base_func_id in line and "(" in line:
+        if base_func_pattern.search(line) and (
+            "(" in line
+            or (idx + 1 < len(lines) and "(" in lines[idx + 1])
+            or (idx + 2 < len(lines) and "(" in lines[idx + 2])
+        ):
             stripped = line.strip()
             if not stripped.startswith(("//", "/*", "*")) and not stripped.endswith(
                 ";"
@@ -1590,6 +2172,87 @@ def _camel_to_words(name: str) -> str:
     return s.lower()
 
 
+def _replace_ligatures(text: str) -> str:
+    ligatures = {
+        "ﬀ": "ff",
+        "ﬁ": "fi",
+        "ﬂ": "fl",
+        "ﬃ": "ffi",
+        "ﬄ": "ffl",
+        "ﬅ": "ft",
+        "ﬆ": "st",
+        "ꜳ": "aa",
+    }
+    for search, replace in ligatures.items():
+        text = text.replace(search, replace)
+    return text
+
+
+def _replace_special_spaces(text: str) -> str:
+    special_spaces = {
+        "\u00a0": " ",
+        "\u202f": " ",
+        "\u2009": " ",
+        "\u2002": " ",
+        "\u2003": " ",
+    }
+    for search, replace in special_spaces.items():
+        text = text.replace(search, replace)
+    return text
+
+
+def _replace_quotes(text: str) -> str:
+    quotes = {
+        "„": '"',
+        "“": '"',
+        "”": '"',
+        "‟": '"',
+        "«": '"',
+        "»": '"',
+        "‚": "'",
+        "‘": "'",
+        "’": "'",
+        "‛": "'",
+    }
+    for search, replace in quotes.items():
+        text = text.replace(search, replace)
+    return text
+
+
+def _replace_dashes(text: str) -> str:
+    dashes = {
+        "—": "-",
+        "–": "-",
+        "−": "-",
+        "‑": "-",
+        "‐": "-",
+    }
+    for search, replace in dashes.items():
+        text = text.replace(search, replace)
+    return text
+
+
+def cleanup_text(text: str) -> str:
+    text = _replace_ligatures(text)
+    text = _replace_special_spaces(text)
+    text = _replace_quotes(text)
+    text = _replace_dashes(text)
+    return text
+
+
+def _cleanup_summary_model(summary: FileSummaryModel) -> None:
+    summary.file_purpose = [cleanup_text(t) for t in summary.file_purpose]
+    summary.core_responsibilities = [
+        cleanup_text(t) for t in summary.core_responsibilities
+    ]
+    summary.key_types_and_functions = [
+        cleanup_text(t) for t in summary.key_types_and_functions
+    ]
+    summary.control_flow = [cleanup_text(t) for t in summary.control_flow]
+    summary.dependencies = [cleanup_text(t) for t in summary.dependencies]
+    summary.how_it_fits = [cleanup_text(t) for t in summary.how_it_fits]
+
+
 # -----------------------------------------------------------------------------
 # Cache / DB
 # -----------------------------------------------------------------------------
@@ -1607,6 +2270,155 @@ def compute_normalized_body_hash(impl: str) -> str:
     return h.hexdigest()
 
 
+def compute_normalized_file_hash(content: str) -> str:
+    code = content
+    # Normalize whitespace only; keep comments for semantic context
+    code = re.sub(r"\s+", " ", code).strip()
+    h = xxhash.xxh3_128()
+    h.update(code)
+    return h.hexdigest()
+
+
+def _build_bodyfile_func_map(
+    funcs: Optional[List[FuncInfo]], repo_root: Path
+) -> Dict[Path, List[FuncInfo]]:
+    func_map: Dict[Path, List[FuncInfo]] = {}
+    if not funcs:
+        return func_map
+    for func in funcs:
+        bodyfile = func.bodyfile
+        if not bodyfile:
+            continue
+        path = bodyfile
+        if not path.is_absolute():
+            path = (repo_root / path).resolve()
+        else:
+            path = path.resolve()
+        func_map.setdefault(path, []).append(func)
+    return func_map
+
+
+def _render_xml_func_comment(func: FuncInfo) -> List[str]:
+    brief = func.brief.strip() if func.brief else "TODO: clarify function purpose."
+    lines = ["/*!"]
+    lines.append(f"\t\\brief {brief}")
+    if func.details:
+        lines.append("")
+        for ln in func.details.split("\n"):
+            if ln.strip():
+                lines.append(f"\t{ln}")
+        lines.append("")
+    for pname, _ptype in func.params:
+        if not pname:
+            continue
+        pdesc = func.param_docs.get(pname)
+        if pdesc:
+            lines.append(f"\t\\param {pname} {pdesc}")
+        else:
+            lines.append(f"\t\\param {pname} TODO: clarify {pname} parameter.")
+    if func.returns:
+        if func.return_desc:
+            lines.append(f"\t\\return {func.return_desc}")
+        else:
+            lines.append("\t\\return TODO: clarify return value.")
+    lines.append("*/")
+    return lines
+
+
+def _build_original_comment_from_xml(func: FuncInfo) -> str:
+    parts: List[str] = []
+    if func.brief:
+        parts.append(f"Brief: {func.brief}")
+    if func.details:
+        parts.append(f"Details: {func.details}")
+    if func.params:
+        param_lines: List[str] = []
+        for pname, _ptype in func.params:
+            if not pname:
+                continue
+            pdesc = func.param_docs.get(pname)
+            if pdesc:
+                param_lines.append(f"{pname}: {pdesc}")
+        if param_lines:
+            parts.append("Params: " + "; ".join(param_lines))
+    if func.return_desc:
+        parts.append(f"Returns: {func.return_desc}")
+    return "\n".join(parts)
+
+
+def _extract_comment_from_body(func: FuncInfo, repo_root: Path) -> str:
+    bodyfile = func.bodyfile or func.file
+    if not bodyfile.is_absolute():
+        bodyfile = (repo_root / bodyfile).resolve()
+    if not bodyfile.exists():
+        return ""
+    lines = read_file(bodyfile)
+    start_idx = (func.bodystart or func.line) - 1
+    if start_idx < 0 or start_idx >= len(lines):
+        return ""
+    func_id = get_func_identifier(func)
+    decl_idx = find_declaration_line_for_body(lines, start_idx, func_id)
+    if decl_idx == -1:
+        return ""
+    decl_idx = find_decl_anchor(lines, decl_idx)
+    return extract_comments_for_declaration(lines, decl_idx)
+
+
+def _build_original_class_comment_from_xml(class_info: ClassInfo) -> str:
+    parts: List[str] = []
+    if class_info.brief:
+        parts.append(f"Brief: {class_info.brief}")
+    if class_info.details:
+        parts.append(f"Details: {class_info.details}")
+    # if class_info.member_summaries:
+    #     parts.append("Members: " + "; ".join(class_info.member_summaries))
+    return "\n".join(parts)
+
+
+def _augment_source_with_xml_doxygen(
+    raw_lines: List[str],
+    src_path: Path,
+    func_map: Dict[Path, List[FuncInfo]],
+) -> List[str]:
+    lines = list(raw_lines)
+    funcs = func_map.get(src_path.resolve())
+    if not funcs:
+        return lines
+
+    insert_items: List[Tuple[int, List[str]]] = []
+    for func in funcs:
+        if not func.bodystart:
+            continue
+        func_id = get_func_identifier(func)
+        body_idx = func.bodystart - 1
+        decl_idx = find_declaration_line_for_body(lines, body_idx, func_id)
+        if decl_idx == -1:
+            continue
+        decl_idx = find_decl_anchor(lines, decl_idx)
+        if has_existing_doxygen(lines, decl_idx):
+            continue
+
+        existing_comment = extract_comment_block_above(lines, decl_idx)
+        if existing_comment.strip():
+            continue
+        inline_comment = extract_inline_comment(lines[decl_idx])
+        if inline_comment.strip():
+            continue
+        trailing_comment = extract_trailing_comment_lines(lines, decl_idx)
+        if trailing_comment.strip():
+            continue
+
+        block_lines = _render_xml_func_comment(func)
+        if decl_idx > 0 and lines[decl_idx - 1].strip() != "":
+            block_lines = [""] + block_lines
+        insert_items.append((decl_idx, block_lines))
+
+    for decl_idx, block_lines in sorted(insert_items, key=lambda x: x[0], reverse=True):
+        lines[decl_idx:decl_idx] = block_lines
+
+    return lines
+
+
 def make_func_key(func: FuncInfo, func_id: str) -> str:
     # As stable and unique as possible
     # return f"{func.file}:{func_id}:{func.definition}{func.argsstring}"
@@ -1615,10 +2427,7 @@ def make_func_key(func: FuncInfo, func_id: str) -> str:
 
 class FunctionCacheEntry(BaseModel):
     body_hash: str
-    has_doxygen: bool
     is_trivial: Optional[bool] = None
-    generated_by_ai: bool = False
-    comment_hash: Optional[str] = None
 
 
 class CacheFile(BaseModel):
@@ -1653,7 +2462,8 @@ def generate_doxygen_comments(
     mcp_enabled: bool = False,
     mcp_max_examples: int = 3,
     mcp_timeout: int = 20,
-    force_trivial: bool = False,
+    details_mode: str = "mixed",
+    update_trivial: bool = False,
     scope_dir: Optional[Path] = None,
     callsite_max: int = 3,
     callsite_context_lines: int = 30,
@@ -1695,6 +2505,8 @@ def generate_doxygen_comments(
                 p = (repo_root / p).resolve()
             if not p.exists():
                 continue
+            if should_skip_project_file(p):
+                continue
 
             is_header = p.suffix.lower() in {".h", ".hpp", ".hh", ".hxx"}
             cand = (p, f.line, is_header)
@@ -1706,7 +2518,7 @@ def generate_doxygen_comments(
                 bp = f.bodyfile
                 if not bp.is_absolute():
                     bp = (repo_root / bp).resolve()
-                if bp.exists():
+                if bp.exists() and not should_skip_project_file(bp):
                     impl_candidate = (bp, int(f.bodystart), False)
 
         if len(header_candidates) > 1 and impl_candidate:
@@ -1750,26 +2562,25 @@ def generate_doxygen_comments(
 
         if scope_path and not is_under_dir(fpath, scope_path):
             continue
-
-        # Ignore operators because they are usually too trivial
-        if func.name.startswith("operator"):
+        if should_skip_project_file(fpath):
             continue
 
+        # Ignore operators because they are usually too trivial
+        # if func.name.startswith("operator"):
+        #     continue
+
         if func.name == "va":
+            continue
+
+        if func.name in ("compile_time_assert", "assert_sizeof", "assert_offsetof"):
             continue
 
         if func.is_pure_virtual:
             continue
 
-        # HACK: only use files whose path contains 'Angles'
+        # HACK: filter files or functions for debugging
         # if (
-        #     "Plane" != fpath.stem
-        #     and "Str" != fpath.stem
-        #     and "Vector" != fpath.stem
-        #     and "BTree" != fpath.stem
-        #     and "ParallelJobList" != fpath.stem
-        #     and "Timer" != fpath.stem
-        #     and "Parser" != fpath.stem
+        #     "Angles" != fpath.stem
         #     and "Dict" != fpath.stem
         # ):
         #     continue
@@ -1778,6 +2589,8 @@ def generate_doxygen_comments(
         #     continue
 
         func_id = get_func_identifier(func)
+        if _suppress_body_fetch_warning(func_id):
+            continue
         func_key = make_func_key(func, func_id)
 
         # Only process the canonical target for this signature
@@ -1790,6 +2603,9 @@ def generate_doxygen_comments(
 
         impl = extract_implementation(func, repo_root, max_chars=maximpl)
         if not impl.strip():
+            continue
+
+        if is_trivial_destructor(func, impl):
             continue
 
         if impl.endswith(";"):
@@ -1817,12 +2633,21 @@ def generate_doxygen_comments(
             is_trivial_getter(func, impl)
             or is_trivial_setter(func, impl)
             or is_trivial_forwarder(func, impl)
+            or func.name.startswith("operator")
         )
-        current_trivial = True if force_trivial else computed_trivial
+        param_count = count_non_template_params(func)
+        if details_mode in ("trivial", "min"):
+            current_trivial = True
+        elif details_mode == "mixed":
+            current_trivial = param_count <= 3
+        else:
+            current_trivial = computed_trivial
         cached_trivial = entry.is_trivial if entry else None
-        trivial_changed = (
-            cached_trivial is not None and cached_trivial != current_trivial
-        )
+        trivial_changed = False
+        if update_trivial:
+            trivial_changed = (
+                cached_trivial is not None and cached_trivial != current_trivial
+            )
 
         # --- Skip Criteria ---
         # 1) Body not changed and Doxygen already present -> skip completely
@@ -1836,9 +2661,6 @@ def generate_doxygen_comments(
         if has_doxy and not entry:
             cache.functions[func_key] = FunctionCacheEntry(
                 body_hash=body_hash,
-                has_doxygen=True,
-                generated_by_ai=False,
-                comment_hash=None,
                 is_trivial=current_trivial,
             )
             continue
@@ -1857,7 +2679,7 @@ def generate_doxygen_comments(
     # ----------------------------------
     # 3. Generate AI comments (slow)
     # ----------------------------------
-    progressbar = tqdm(ai_candidates, desc="AI generating comments")
+    progressbar = tqdm(ai_candidates, desc="AI generating function comments")
     for (
         func,
         func_id,
@@ -1873,12 +2695,16 @@ def generate_doxygen_comments(
         lines = read_file(fpath)
         idx = max(0, min(func.line - 1, len(lines) - 1))
         decl_idx = find_decl_anchor(lines, idx)
-        orig_comment = extract_comments_for_declaration(lines, decl_idx)
+        orig_comment = _build_original_comment_from_xml(func)
+        if not orig_comment.strip():
+            orig_comment = extract_comments_for_declaration(lines, decl_idx)
+        if not orig_comment.strip():
+            orig_comment = _extract_comment_from_body(func, repo_root)
         if not orig_comment.strip():
             orig_comment = None
 
-        # if orig_comment:
-        #    print(f"func {func.name} - original comment: {orig_comment}\n")
+        if orig_comment:
+            print(f"func {func.name} - original comment: {orig_comment}\n")
 
         mcp_context = None
         if mcp_cpp_server:
@@ -1920,12 +2746,8 @@ def generate_doxygen_comments(
         num_comments += 1
 
         # Update Cache (although it gets not saved to disc yet)
-        comment_hash = compute_normalized_body_hash(block)
         cache.functions[func_key] = FunctionCacheEntry(
             body_hash=body_hash,
-            has_doxygen=True,
-            generated_by_ai=True,
-            comment_hash=comment_hash,
             is_trivial=trivial,
         )
 
@@ -2039,6 +2861,334 @@ def generate_doxygen_comments(
     return total
 
 
+def generate_class_comments(
+    classes: List[ClassInfo],
+    project_root: Path,
+    llm: str,
+    thinking: Optional[object] = None,
+    verbose: bool = False,
+    dry_run: bool = False,
+    scope_dir: Optional[Path] = None,
+) -> int:
+    if not classes:
+        return 0
+
+    scope_path = scope_dir.resolve() if scope_dir else None
+    insert_map: Dict[Path, List[Tuple[int, List[str], str]]] = {}
+
+    ai_candidates: List[ClassInfo] = []
+    scanned = 0
+    skipped_missing_file = 0
+    skipped_struct = 0
+    # skipped_non_header = 0
+    skipped_out_of_scope = 0
+    skipped_project_excluded = 0
+    skipped_existing_doxygen = 0
+    skipped_no_decl = 0
+
+    for cls in tqdm(classes, desc="Scanning class comments"):
+        scanned += 1
+        if cls.kind == "struct":
+            skipped_struct += 1
+            continue
+        cpath = cls.file
+        if not cpath.is_absolute():
+            cpath = (project_root / cpath).resolve()
+        if not cpath.exists():
+            skipped_missing_file += 1
+            continue
+        if scope_path and not is_under_dir(cpath, scope_path):
+            skipped_out_of_scope += 1
+            continue
+        if should_skip_project_file(cpath):
+            skipped_project_excluded += 1
+            continue
+        # if not is_header(cpath):
+        #     skipped_non_header += 1
+        #     continue
+
+        lines = read_file(cpath)
+        class_idx = max(0, min(cls.line - 1, len(lines) - 1))
+        decl_idx = find_class_anchor(lines, class_idx)
+        if has_existing_doxygen(lines, decl_idx):
+            skipped_existing_doxygen += 1
+            continue
+
+        orig_comment = _build_original_class_comment_from_xml(cls)
+        if not orig_comment.strip():
+            orig_comment = extract_comments_for_declaration(lines, decl_idx)
+        if not orig_comment.strip():
+            orig_comment = None
+
+        # if orig_comment:
+        #     print(f"func {cls.name} - original comment: {orig_comment}\n")
+
+        raw_decl = extract_class_declaration_block(lines, class_idx)
+        if not raw_decl.strip():
+            skipped_no_decl += 1
+            continue
+
+        class_info = ClassInfo(
+            file=cls.file,
+            line=cls.line,
+            name=cls.name,
+            kind=cls.kind,
+            brief=cls.brief,
+            details=cls.details,
+            member_summaries=cls.member_summaries,
+            raw_declaration=raw_decl,
+            original_comment=orig_comment,
+        )
+        ai_candidates.append(class_info)
+
+    skipped = scanned - len(ai_candidates)
+    print(
+        f"[class] scanned: {scanned}, candidates: {len(ai_candidates)}, skipped: {skipped}"
+    )
+    if skipped:
+        print(
+            "[class] skipped: "
+            f"missing_file={skipped_missing_file}, "
+            f"structs={skipped_struct}, "
+            # f"non_header={skipped_non_header}, "
+            f"out_of_scope={skipped_out_of_scope}, "
+            f"project_excluded={skipped_project_excluded}, "
+            f"existing_doxygen={skipped_existing_doxygen}, "
+            f"no_decl={skipped_no_decl}"
+        )
+
+    ai_attempted = 0
+    ai_generated = 0
+    ai_failed = 0
+
+    progressbar = tqdm(ai_candidates, desc="AI generating class comments")
+    for class_info in progressbar:
+        progressbar.set_postfix(cls=class_info.name)
+        ai_attempted += 1
+        model, ok = ai_generate_class_comment(
+            class_info, llm, thinking=thinking, verbose=verbose
+        )
+        if not ok or model is None or not model.brief:
+            ai_failed += 1
+            continue
+        ai_generated += 1
+
+        block_lines = render_class_comment_block(class_info, model)
+        cpath = class_info.file
+        if not cpath.is_absolute():
+            cpath = (project_root / cpath).resolve()
+        insert_map.setdefault(cpath, []).append(
+            (class_info.line, block_lines, class_info.name)
+        )
+
+    print(
+        f"[class] AI attempted: {ai_attempted}, generated: {ai_generated}, failed: {ai_failed}"
+    )
+
+    total = 0
+    for path, items in tqdm(insert_map.items(), desc="Inserting class comments"):
+        lines = read_file(path)
+        items.sort(key=lambda x: x[0], reverse=True)
+
+        changed = False
+        for line_1b, block_lines, class_name in items:
+            class_idx = line_1b - 1
+            if class_idx < 0 or class_idx >= len(lines):
+                continue
+
+            decl_idx = find_class_anchor(lines, class_idx)
+            if has_existing_doxygen(lines, decl_idx):
+                continue
+
+            decl_idx = cleanup_comments_above(lines, decl_idx, class_name)
+
+            if decl_idx > 0 and lines[decl_idx - 1].strip() != "":
+                lines.insert(decl_idx, "")
+                decl_idx += 1
+
+            lines[decl_idx:decl_idx] = block_lines
+            changed = True
+            total += 1
+
+        if changed and not dry_run:
+            write_file(path, lines)
+
+    return total
+
+
+# -----------------------------------------------------------------------------
+# Header Summary Generation
+# -----------------------------------------------------------------------------
+def generate_header_summaries(
+    scope_dir: Path,
+    project_root: Path,
+    arch_root: Path,
+    llm: str,
+    thinking: Optional[object] = None,
+    verbose: bool = False,
+    funcs: Optional[List[FuncInfo]] = None,
+    summarize_mode: Optional[str] = None,
+) -> int:
+    """
+    Generates architecture-level Markdown summaries for all C++ header and
+    source files under *scope_dir*. Each summary is written into a mirror
+    tree under *arch_root* as ``<filename>.md`` and is also inserted as a
+    file-level Doxygen block directly under the GPL header.
+
+    A SHA-256 fingerprint of the source file is embedded in the first line so
+    stale docs can be detected. Files whose hash has not changed are skipped.
+    """
+    if not scope_dir or not scope_dir.exists():
+        print(f"[summary] scope-dir does not exist: {scope_dir}")
+        return 0
+
+    cpp_files = sorted(p for p in scope_dir.rglob("*") if is_header(p) or is_source(p))
+
+    if not cpp_files:
+        print(f"[summary] No C++ files found under {scope_dir}")
+        return 0
+
+    func_map = _build_bodyfile_func_map(funcs, project_root)
+    summarize_mode = summarize_mode or "all"
+
+    summary_agent = Agent(
+        _build_ollama_model_from_llm(llm),
+        output_type=HeaderSummaryModel,
+        system_prompt=(
+            "You are a senior C++ software architect. "
+            "You are analyzing source code from Roguestrad, a RBDOOM-3-BFG engine fork which is a derivate of Doom 3 BFG by id Software.\n"
+            "Summarize the provided C++ file into the requested structured sections.\n"
+            "Be precise, technical, and concise. Focus on architectural significance.\n"
+            "Use em-dash notation for key_types_and_functions entries, e.g.:\n"
+            "  `idFoo` — short description of the class.\n"
+            "  `idFoo::Bar(int x)` — what this method does.\n"
+            "Every entry must start with a backticked identifier (type or function), then an em dash and description.\n"
+            "Each bullet should be a complete, informative sentence or phrase.\n"
+            "For control_flow, describe how data or logic flows at runtime.\n"
+            "For dependencies, reference concrete header paths where possible.\n"
+            "For how_it_fits, explain this component’s role in the larger engine.\n"
+            "If details are unclear, write 'TODO: clarify ...' rather than guessing.\n"
+        ),
+    )
+
+    if thinking is not None:
+        summary_agent = Agent(
+            _build_ollama_model_from_llm(llm),
+            output_type=HeaderSummaryModel,
+            system_prompt=summary_agent._system_prompts[0]
+            if summary_agent._system_prompts
+            else "",
+            model_settings={"thinking": thinking},
+        )
+
+    generated = 0
+    print(
+        f"[summary] Generating summaries for {len(cpp_files)} files in {scope_dir} ..."
+    )
+
+    for src_file in tqdm(cpp_files, desc="Summarizing C++ files"):
+        raw_lines = read_file(src_file)
+        if is_source(src_file):
+            augmented_lines = _augment_source_with_xml_doxygen(
+                raw_lines, src_file, func_map
+            )
+        else:
+            augmented_lines = raw_lines
+        content_lines = _strip_file_doxygen_block(augmented_lines)
+        content = "\n".join(content_lines)
+        if not content.strip():
+            continue
+
+        rel_path = src_file.relative_to(project_root)
+        file_sha = compute_normalized_file_hash(content)
+
+        # Determine output path: mirror into arch_root
+        out_path = arch_root / rel_path.with_suffix(rel_path.suffix + ".md")
+
+        existing = _find_file_doxygen_block(raw_lines)
+
+        if summarize_mode == "missing" and existing:
+            if verbose:
+                print(f"  [skip] {rel_path} (has \\file)")
+            continue
+
+        md_hash_matches = False
+        if summarize_mode != "missing" and out_path.exists():
+            first_line = out_path.read_text(encoding="utf-8", errors="ignore").split(
+                "\n", 1
+            )[0]
+            if file_sha in first_line:
+                md_hash_matches = True
+
+        if (
+            summarize_mode == "all"
+            and md_hash_matches
+            and existing
+            and existing[2] == file_sha
+        ):
+            if verbose:
+                print(f"  [skip] {rel_path} (unchanged)")
+            continue
+
+        if (
+            summarize_mode == "markdown-only"
+            and md_hash_matches
+        ):
+            if verbose:
+                print(f"  [skip] {rel_path} (unchanged)")
+            continue
+
+        prompt = f"Analyze this C++ file: {rel_path.as_posix()}\n\nContent:\n{content}"
+
+        try:
+            result = summary_agent.run_sync(prompt)
+            data = result.output
+            _cleanup_summary_model(data)
+
+            if summarize_mode != "markdown-only":
+                _insert_file_doxygen_comment(src_file, rel_path, data, file_sha)
+
+            md_lines = [
+                f"<!-- doxygenix: xxh128={file_sha} -->",
+                "",
+                f"# {rel_path.as_posix()}",
+                "",
+                "## File Purpose",
+            ]
+            md_lines.extend(f"- {p}" for p in data.file_purpose)
+
+            md_lines.append("")
+            md_lines.append("## Core Responsibilities")
+            md_lines.extend(f"- {r}" for r in data.core_responsibilities)
+
+            md_lines.append("")
+            md_lines.append("## Key Types and Functions")
+            md_lines.extend(f"- {f}" for f in data.key_types_and_functions)
+
+            md_lines.append("")
+            md_lines.append("## Important Control Flow")
+            md_lines.extend(f"- {c}" for c in data.control_flow)
+
+            md_lines.append("")
+            md_lines.append("## External Dependencies")
+            md_lines.extend(f"- {d}" for d in data.dependencies)
+
+            md_lines.append("")
+            md_lines.append("## How It Fits")
+            md_lines.extend(f"- {h}" for h in data.how_it_fits)
+            md_lines.append("")  # trailing newline
+
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text("\n".join(md_lines), encoding="utf-8")
+            generated += 1
+
+        except Exception as e:
+            print(f"  [error] {rel_path}: {e}")
+
+    print(f"[summary] Generated {generated} summaries.")
+    return generated
+
+
 # -----------------------------------------------------------------------------
 # CLI
 # -----------------------------------------------------------------------------
@@ -2075,6 +3225,14 @@ def run_doxygen(
     xml_subdir = xml_subdir or "xml"
 
     xml_full_path = (xml_output_dir / xml_subdir).resolve()
+
+    # Ensure OUTPUT_DIRECTORY exists before running Doxygen
+    try:
+        xml_output_dir.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to create Doxygen output directory: {xml_output_dir}"
+        ) from exc
 
     # Delete old XML folder to avoid stale files
     if clean_xml and xml_full_path.exists():
@@ -2126,15 +3284,15 @@ def run_doxygen(
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--xml-dir", default="doxygen-xml/xml")
+    ap.add_argument("--xml-dir", default="docs/doxygen/xml")
     ap.add_argument("--project-root", default=".")
     ap.add_argument("--scope-dir", default="code/idlib/containers")
     ap.add_argument("--llm", default="ollama/qwen3-coder")
     # ap.add_argument("--llm", default="ollama/gemma4")
     ap.add_argument("--max-impl", type=int, default=6000)
     ap.add_argument("--apply", action="store_true")
-    ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--cache-file", default="doxy_ai_cache.json")
+
+    ap.add_argument("--cache-file", default="doxygenix_func_cache.json")
     ap.add_argument("--callsite-max", type=int, default=3)
     ap.add_argument("--callsite-context", type=int, default=30)
     ap.add_argument(
@@ -2143,13 +3301,48 @@ def main():
         choices=["auto", "true", "false", "low", "medium", "high"],
     )
     ap.add_argument("-v", "--verbose", action="store_true")
-    ap.add_argument("--force-trivial", action="store_true")
+    ap.add_argument(
+        "--details",
+        default="mixed",
+        choices=["trivial", "min", "mixed", "max"],
+        help="Detail mode: trivial/min (force trivial), mixed (default, trivial except >3 params), max (full heuristics).",
+    )
+    ap.add_argument(
+        "--skip-class-comments",
+        action="store_true",
+        help="Skip class comment generation.",
+    )
+    ap.add_argument(
+        "--update-trivial",
+        action="store_true",
+        help="Update comments when trivial/non-trivial status changes",
+    )
+    ap.add_argument(
+        "--summarize-files",
+        nargs="?",
+        const="all",
+        choices=["all", "missing", "markdown-only"],
+        help="Generate summaries: 'all' (default), 'missing' (only files without \\file, skip hash), or 'markdown-only' (no \\file insertion)",
+    )
+    ap.add_argument(
+        "--summarize-only",
+        action="store_true",
+        help="Skip function comment generation and only build summaries",
+    )
+
+    ap.add_argument(
+        "--arch-root",
+        default="docs/architecture",
+        help="Root directory for architecture .md output (default: architecture)",
+    )
     args = ap.parse_args()
 
     xml_dir = Path(args.xml_dir)
     project_root = Path(args.project_root)
     scope_dir = Path(args.scope_dir) if args.scope_dir else None
     cache_base = project_root
+    # cache_base = project_root / ".cache" / "doxygenix"
+    # cache_base.mkdir(parents=True, exist_ok=True)
     cache_path = cache_base / args.cache_file
 
     thinking_setting: Optional[object] = None
@@ -2160,28 +3353,72 @@ def main():
         else:
             thinking_setting = lowered
 
+    details_mode = args.details
+    if details_mode == "trivial":
+        details_mode = "min"
+
+    print(f"[AI] comment mode: {details_mode}")
     print("Create Doxygen XML …")
     run_doxygen(
         "Doxyfile-xmlgen.cfg", doxygen_exe="doxygen.exe", repo_root=project_root
     )
 
-    funcs = parse_doxygen_xml(xml_dir, project_root, prefer_decl=True)
-    total = generate_doxygen_comments(
-        funcs,
-        project_root,
-        llm=args.llm,
-        thinking=thinking_setting,
-        verbose=args.verbose,
-        dry_run=False,  # not args.apply,
-        maximpl=args.max_impl,
-        cache_path=cache_path,
-        scope_dir=scope_dir,
-        callsite_max=args.callsite_max,
-        callsite_context_lines=args.callsite_context,
-        force_trivial=args.force_trivial,
+    funcs, classes = parse_doxygen_xml(
+        xml_dir, project_root, prefer_decl=True, collect_classes=True
     )
+    total = 0
+    if not args.summarize_only:
+        total = generate_doxygen_comments(
+            funcs,
+            project_root,
+            llm=args.llm,
+            thinking=thinking_setting,
+            verbose=args.verbose,
+            dry_run=False,  # not args.apply,
+            maximpl=args.max_impl,
+            cache_path=cache_path,
+            update_trivial=args.update_trivial,
+            scope_dir=scope_dir,
+            callsite_max=args.callsite_max,
+            callsite_context_lines=args.callsite_context,
+            details_mode=details_mode,
+        )
 
     print(f"Comments inserted: {total}")
+
+    if not args.summarize_only and not args.skip_class_comments:
+        if total > 0:
+            print("Recreate Doxygen XML …")
+            run_doxygen(
+                "Doxyfile-xmlgen.cfg", doxygen_exe="doxygen.exe", repo_root=project_root
+            )
+        funcs, classes = parse_doxygen_xml(
+            xml_dir, project_root, prefer_decl=True, collect_classes=True
+        )
+        class_total = generate_class_comments(
+            classes,
+            project_root=project_root,
+            llm=args.llm,
+            thinking=thinking_setting,
+            verbose=args.verbose,
+            dry_run=False,
+            scope_dir=scope_dir,
+        )
+        print(f"Class comments inserted: {class_total}")
+
+    # -- Header summary generation -------------------------------------------
+    if args.summarize_files:
+        arch_root = Path(args.arch_root)
+        generate_header_summaries(
+            scope_dir=scope_dir,
+            project_root=project_root,
+            arch_root=arch_root,
+            llm=args.llm,
+            thinking=thinking_setting,
+            verbose=args.verbose,
+            funcs=funcs,
+            summarize_mode=args.summarize_files,
+        )
 
 
 if __name__ == "__main__":
